@@ -44,7 +44,10 @@ async fn a_message_is_sent_once_however_often_and_wherever_its_client_retries_it
         .on(1, async || {
             assert_eq!(thread.messages().get().await?.len(), 1);
             assert_eq!(
-                Thread::find_or_fail(thread.id).await?.seq,
+                Thread::find_in_organization(thread.id)
+                    .await?
+                    .expect("the thread")
+                    .seq,
                 1,
                 "one send took one seq"
             );
@@ -109,8 +112,16 @@ async fn a_reply_names_a_message_of_its_thread() {
             let stray = elsewhere.send(&sam, "Elsewhere").await?;
 
             let answer = thread.send(&alex, "Yes").reply_to(&question).await?;
+            // A form's optional fields go straight in...
+            let (no_id, no_reply) = (None, None);
+            let plain = thread
+                .send(&alex, "And")
+                .id(no_id)
+                .reply_to(no_reply)
+                .await?;
 
             assert_eq!(answer.reply_to_id, Some(question.id));
+            assert_eq!(plain.reply_to_id, None);
             assert_eq!(
                 error(thread.send(&alex, "No").reply_to(&stray).await),
                 Error::ReplyElsewhere { message: stray.id }
@@ -148,6 +159,7 @@ async fn files_are_kept_in_order_and_go_with_their_message() {
                 .map(|file| file.name.as_str())
                 .collect();
             assert_eq!(names, ["one.jpg", "voice.m4a"]);
+            assert_eq!(message.body, None, "files alone have no text");
             assert_eq!(message.attachments[1].meta["duration_ms"], 4200);
             assert_eq!(message.attachments[1].size, 12);
             assert_eq!(
@@ -158,6 +170,9 @@ async fn files_are_kept_in_order_and_go_with_their_message() {
             assert_eq!(&read.attachments[1].contents().await?[..], b"a voice note");
             let files = all_files().await?;
             assert_eq!(files.len(), 2, "{files:?}");
+            message.edit(&sam, "A caption").await?;
+            message.edit(&sam, "").await?;
+            assert_eq!(message.body, None, "a caption taken back");
 
             message.delete(&sam).await?;
 

@@ -51,27 +51,28 @@ impl PendingMessage {
     }
 
     /// Send it with the ID its client made, so sending it again, from a retry on any server,
-    /// returns the same message instead of a second one. Without it, it gets a new UUIDv7.
+    /// returns the same message instead of a second one. Without it, or with `None`, it gets a
+    /// new UUIDv7.
     ///
     /// ```no_run
     /// # async fn example(thread: laravel_chat::Thread, sam: impl laravel_chat::HasConversations, client_id: laravel::str::Uuid) -> laravel::Result<()> {
     /// let message = thread.send(&sam, "On my way").id(client_id).await?;
     /// # Ok(()) }
     /// ```
-    pub fn id(mut self, id: Uuid) -> Self {
-        self.id = Some(id);
+    pub fn id(mut self, id: impl Into<Option<Uuid>>) -> Self {
+        self.id = id.into();
         self
     }
 
-    /// Reply to `message`, a message of the same thread, or its ID.
+    /// Reply to `message`, a message of the same thread, or its ID; `None` replies to nothing.
     ///
     /// ```no_run
     /// # async fn example(thread: laravel_chat::Thread, alex: impl laravel_chat::HasConversations, question: laravel_chat::Message) -> laravel::Result<()> {
     /// thread.send(&alex, "Yes, 3 is fine").reply_to(&question).await?;
     /// # Ok(()) }
     /// ```
-    pub fn reply_to(mut self, message: impl Into<Uuid>) -> Self {
-        self.reply_to = Some(message.into());
+    pub fn reply_to(mut self, message: impl Into<Option<Uuid>>) -> Self {
+        self.reply_to = message.into();
         self
     }
 
@@ -102,7 +103,10 @@ impl PendingMessage {
             return Err(Error::EmptyMessage.into());
         }
         let sealer = Sealer::current().await?;
-        let body = sealer.seal(&self.body)?;
+        // A message of files alone has no text...
+        let body = (!self.body.is_empty())
+            .then(|| sealer.seal(&self.body))
+            .transpose()?;
         let names = self
             .attachments
             .iter()
@@ -153,7 +157,7 @@ impl PendingMessage {
                 seq,
                 changed_seq: seq,
                 reply_to_id: self.reply_to,
-                body: body.as_str(),
+                body: body.clone(),
             })
             .await?;
             for (position, ((attachment, name), (file, path))) in

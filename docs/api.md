@@ -6,7 +6,7 @@ Every public item, by type. `P` is any model that implements `HasConversations`;
 
 | Item | What it does |
 | --- | --- |
-| `ChatServiceProvider::new()` | Registers the `chat_*` migrations. Broadcasting is off |
+| `ChatServiceProvider::new()` | Registers the `chat_*` migrations, and the JSON body of an [`Error`](#error). Broadcasting is off |
 | `.broadcast()` | Each event is also a hint on every member's `private-{morph}.{key}` channel, as `private-user.42` |
 | `.broadcast_to(\|member: &Participant\| -> String)` | Names each member's private channel, without `private-` |
 | `ChatConfig { disk }` | `CHAT_DISK`: the disk files are written to, the default disk without it |
@@ -42,8 +42,7 @@ Fields: `id: Uuid`, `name: Option<String>` (opened), `meta: Value`, `seq: i64` (
 | Method | Returns |
 | --- | --- |
 | `Thread::create()` | `PendingThread`; await it for the `Thread` |
-| `Thread::find(id)` | `Option<Thread>` in the current organization, whoever asks: for jobs and admin screens; a route uses `user.threads().find_or_fail(id)` |
-| `Thread::find_or_fail(id)` | `Thread`, or `Error::ThreadNotFound`, whoever asks |
+| `Thread::find_in_organization(id)` | `Option<Thread>` in the current organization, whoever asks: for jobs and admin screens; a route uses `user.threads().find_or_fail(id)` |
 | `send(&P, body)` | `PendingMessage`; await it for the `Message` |
 | `messages()` | [`Messages`](#messages), oldest first |
 | `message(id)` | `Option<Message>` of this thread |
@@ -51,8 +50,10 @@ Fields: `id: Uuid`, `name: Option<String>` (opened), `meta: Value`, `seq: i64` (
 | `members()` | `Vec<Participant>` now, in the order they joined |
 | `member(&M)` | `Option<Participant>` while it's a member |
 | `has_member(&M)` | `bool` |
-| `add_member(&P)` | Adds it, or brings it back; a member already is one |
+| `add_member(&P)` | [`PendingMember`](#pendingmember); await it to add it, or bring it back; a member already is one. It starts caught up: earlier messages aren't unread for it |
 | `remove_member(&P)` | Takes it out; its messages stay |
+| `rename(&P, name)` | Renames it, for a member, sealed; reloads `self`. `ThreadUpdated`, no `seq` |
+| `update_meta(&P, json)` | Replaces its `meta`, for a member, not sealed; reloads `self`. `ThreadUpdated`, no `seq` |
 | `mark_read(&P, up_to)` | Moves its read cursor to `up_to`: forward only, no further than the thread's `seq`. `Error::NotAMember` for others |
 | `unread_count(&M)` | `u64`: others' messages after its cursor, not deleted; `0` for someone who isn't a member |
 
@@ -60,23 +61,29 @@ Fields: `id: Uuid`, `name: Option<String>` (opened), `meta: Value`, `seq: i64` (
 
 | Method | Sets |
 | --- | --- |
-| `.id(uuid)` | The client's ID: the same one from the same creator returns the thread made first; from anyone else, `Error::IdTaken`. Without `.by(..)`, it returns the thread made with it and no creator |
+| `.id(uuid)` | The client's ID, or an `Option` of it: the same one from the same creator returns the thread made first; from anyone else, `Error::IdTaken`. Without `.by(..)`, it returns the thread made with it and no creator |
 | `.name(name)` | Its name, sealed |
 | `.meta(json)` | The application's own details, not sealed |
 | `.by(&P)` | Its creator, also a member |
 | `.members([&a, &b])`, `.member(&P)` | Members, of one type per call |
 
+### `PendingMember`
+
+| Method | Sets |
+| --- | --- |
+| `.with_history_unread()` | Leaves the messages sent before it joined unread: a new member's cursor starts at `0`, one brought back keeps the cursor it left with |
+
 ## `Message`
 
-Fields: `id: Uuid`, `thread_id`, `author_type`, `author_id`, `seq` (its place), `changed_seq` (its latest change), `reply_to_id: Option<Uuid>`, `body: Option<String>` (opened; `None` once deleted), `attachments: Vec<Attachment>` (in order), `reactions: Vec<Reaction>`, `edited_at`, `deleted_at`, `created_at`, `updated_at`. `&Message` converts into its `Uuid`.
+Fields: `id: Uuid`, `thread_id`, `author_type`, `author_id`, `seq` (its place), `changed_seq` (its latest change), `reply_to_id: Option<Uuid>`, `body: Option<String>` (opened; `None` for files alone and once deleted), `attachments: Vec<Attachment>` (in order), `reactions: Vec<Reaction>`, `edited_at`, `deleted_at`, `created_at`, `updated_at`. `&Message` converts into `Option<Uuid>`, for `reply_to`.
 
 | Method | Returns |
 | --- | --- |
-| `Message::find(id)` | `Option<Message>` in the current organization, whoever asks |
+| `Message::find_in_organization(id)` | `Option<Message>` in the current organization, whoever asks: for jobs; a route uses `thread.message(id)` |
 | `is_by(&M)` | `bool`: whether it wrote it |
 | `is_deleted()` | `bool` |
 | `author::<M>()` | `Option<M>` when its author is an `M` |
-| `edit(&P, body)` | Changes the body, for a member when `can_edit_message` allows; reloads `self` |
+| `edit(&P, body)` | Changes the body, for a member when `can_edit_message` allows; `""` on a message with files is `None`; reloads `self` |
 | `delete(&P)` | Deletes it for everyone, for a member when `can_delete_message` allows: body, files and reactions go, the row stays. A second delete does nothing |
 | `react(&P, emoji)`, `unreact(&P, emoji)` | One reaction per member, message and emoji, 1 to 64 bytes; at most 20 per member and message |
 | `seen_by()` | `Vec<Participant>`: members but the author who have read it |
@@ -86,8 +93,8 @@ Fields: `id: Uuid`, `thread_id`, `author_type`, `author_id`, `seq` (its place), 
 
 | Method | Sets |
 | --- | --- |
-| `.id(uuid)` | The client's ID: the same one from the same author in the same thread returns the message sent first, on any server, while the author is a member; otherwise `Error::IdTaken` |
-| `.reply_to(&message or uuid)` | A message of the same thread, else `Error::ReplyElsewhere` |
+| `.id(uuid)` | The client's ID, or an `Option` of it: the same one from the same author in the same thread returns the message sent first, on any server, while the author is a member; otherwise `Error::IdTaken` |
+| `.reply_to(&message, uuid or Option)` | A message of the same thread, else `Error::ReplyElsewhere`; `None` replies to nothing |
 | `.attach(PendingAttachment)` | A file; call it again for more |
 
 ### `Messages`
@@ -115,7 +122,7 @@ A model of `chat_attachments`. Fields: `id`, `message_id`, `name` (as sent, neve
 
 ## `Participant` and `Reaction`
 
-`Participant` is a model of `chat_participants`: `thread_id`, `participant_type`, `participant_id`, `read_seq`, `joined_at`, `left_at: Option<Timestamp>`. `is_model(&M)` says whether it's that model; `model::<M>()` loads it.
+`Participant` is a model of `chat_participants`: `thread_id`, `participant_type`, `participant_id`, `read_seq` (not serialized, so `members()` never says how far another has read), `joined_at`, `left_at: Option<Timestamp>`. `is_model(&M)` says whether it's that model; `model::<M>()` loads it.
 
 `Reaction` is a model of `chat_reactions`: `message_id`, `participant_type`, `participant_id`, `emoji`, `created_at`. `is_by(&M)` says whether that model reacted.
 
@@ -126,6 +133,7 @@ In `laravel_chat::events`; each derives `Event` and `Queueable` and carries `org
 | Event | Hint name | Other fields |
 | --- | --- | --- |
 | `ThreadCreated` | `chat.thread.created` | — |
+| `ThreadUpdated` | `chat.thread.updated`, without the name | `updated_by_type`, `updated_by_id` |
 | `MemberAdded` | `chat.member.added` | `participant_type`, `participant_id` |
 | `MemberRemoved` | `chat.member.removed`, to the member too | `participant_type`, `participant_id` |
 | `MessageSent` | `chat.message.sent` | `message_id`, `seq`, `author_type`, `author_id`, `reply_to_id` |
@@ -135,22 +143,24 @@ In `laravel_chat::events`; each derives `Event` and `Queueable` and carries `org
 | `ReactionRemoved` | `chat.reaction.removed`, without the emoji | the same |
 | `ThreadRead` | `chat.thread.read`, the thread's `seq`, not who | `participant_type`, `participant_id`, `read_seq` |
 
+With the `organization` feature, `events::InThreadOrganization(event.organization_id)` is a queued listener's `middleware`: the job runs in the event's organization, wherever the event was dispatched (inside `organization.execute(..)` too, where laravel-organization's `InOrganization` finds none), and fails for good once the organization is trashed, deleted or suspended.
+
 ## `Error`
 
-`Error::from_laravel(&laravel::Error)` gets it back. A handler that returns it with `?` answers its status.
+`Error::from_laravel(&laravel::Error)` gets it back. A handler that returns it with `?` answers its status. Its `Display` is the short message below, for the user; `code()` is stable, for a client to match on; `hint()` says what to do next, for the developer. To a JSON request, the provider renders `{"message", "code"}`, and `"hint"` while `APP_DEBUG` is on; an application's own `errors.render::<laravel_chat::Error>(..)` replaces it.
 
-| Variant | Status | When |
-| --- | --- | --- |
-| `ThreadNotFound { thread }` | 404 | No such thread in the current organization |
-| `MessageNotFound { message }` | 404 | No such message in the current organization |
-| `NotAMember { thread, participant }` | 403 | Sending, editing, deleting, reacting or marking read by someone who isn't a member now |
-| `NotAllowed { action, message, participant }` | 403 | Editing or deleting another's message, by default |
-| `IdTaken { id }` | 409 | A client's ID that's another creator's, author's, thread's or organization's |
-| `MessageDeleted { message }` | 409 | Editing or reacting to a deleted message |
-| `EmptyMessage` | 422 | No body and no files |
-| `InvalidReaction { length }` | 422 | A reaction that isn't 1 to 64 bytes |
-| `TooManyReactions` | 422 | A member's 21st different reaction to a message |
-| `ReplyElsewhere { message }` | 422 | A reply to another thread's message |
+| Variant | Status | `code()` | Message | When |
+| --- | --- | --- | --- | --- |
+| `ThreadNotFound { thread }` | 404 | `chat.thread_not_found` | Thread not found | No such thread in the current organization, or, from `user.threads()`, none the user is a member of now |
+| `MessageNotFound { message }` | 404 | `chat.message_not_found` | Message not found | No such message in the current organization |
+| `NotAMember { thread, participant }` | 403 | `chat.not_a_member` | Not a member of this thread | Sending, editing, deleting, reacting, marking read, renaming or changing `meta` by someone who isn't a member now |
+| `NotAllowed { action, message, participant }` | 403 | `chat.not_allowed` | You may not edit (delete) this message | Editing or deleting another's message, by default |
+| `IdTaken { id }` | 409 | `chat.id_taken` | This ID is taken | A client's ID that's another creator's, author's, thread's or organization's |
+| `MessageDeleted { message }` | 409 | `chat.message_deleted` | This message was deleted | Editing or reacting to a deleted message |
+| `EmptyMessage` | 422 | `chat.empty_message` | A message needs text or a file | No body and no files |
+| `InvalidReaction { length }` | 422 | `chat.invalid_reaction` | A reaction is 1 to 64 bytes | A reaction that isn't 1 to 64 bytes |
+| `TooManyReactions` | 422 | `chat.too_many_reactions` | Too many reactions on this message | A member's 21st different reaction to a message |
+| `ReplyElsewhere { message }` | 422 | `chat.reply_elsewhere` | The message replied to isn't in this thread | A reply to another thread's message |
 
 With the `organization` feature, every call outside an organization fails with laravel-organization's `NoCurrentOrganization`.
 
@@ -164,7 +174,7 @@ With the `organization` feature, every call outside an organization fails with l
 | `chat_reactions` | `Reaction` |
 | `chat_attachments` | `Attachment`: a file's name (sealed), type, size, disk and path |
 
-`ThreadRow` and `MessageRow` are public for exports (`.decrypting(MessageRow::body)`, `.decrypting(ThreadRow::name)`, `.decrypting(Attachment::name)`) and reports of your own; write through `Thread` and `Message`, which lock the thread and number each change. Every table has `organization_id`, `0` without the feature. On MySQL the tables' text is `utf8mb4_0900_bin`, so keys and reactions compare as written.
+`ThreadRow` and `MessageRow` are public for exports (`.decrypting(MessageRow::body)`, `.decrypting(ThreadRow::name)`, `.decrypting(Attachment::name)`) and reports of your own. They, `Attachment`, `Participant` and `Reaction` are `#[model]`s, so they have `create`, `update` and `delete`: don't write with them. Write through `Thread` and `Message`, which lock the thread, number each change, seal names and bodies, delete files and tell the members; a row deleted directly, such as an attachment, leaves its file on the disk and takes no `seq`, so no client learns of it. Every table has `organization_id`, `0` without the feature. On MySQL the tables' text is `utf8mb4_0900_bin`, so keys and reactions compare as written.
 
 ## Features
 

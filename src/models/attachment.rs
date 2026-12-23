@@ -19,6 +19,9 @@ use crate::integrations::organization;
 /// }
 /// # Ok(()) }
 /// ```
+///
+/// It's a model so the package can query it: a file goes with [`Message::delete`](crate::Message::delete),
+/// which takes it off the disk and tells the members, where a row deleted directly leaves both.
 #[cfg_attr(
     feature = "organization",
     laravel_organization::belongs_to_organization

@@ -7,6 +7,7 @@ use common::{Customer, application, cluster, cluster_with, customer, error, user
 use laravel::db;
 use laravel::http::IntoResponse;
 use laravel::storage;
+use laravel::testing::prelude::*;
 use laravel_chat::prelude::*;
 
 #[tokio::test]
@@ -415,8 +416,86 @@ async fn bodies_and_names_are_sealed_at_rest() {
             assert_eq!(opened, ["Custody", "The door code is 4821", "court-order.pdf"]);
             assert_eq!(thread.name.as_deref(), Some("Custody"));
             assert_eq!(message.attachments[0].name, "court-order.pdf");
-            let found = Thread::find_or_fail(thread.id).await?;
+            let found = Thread::find_in_organization(thread.id).await?.expect("the thread");
             assert_eq!(found.name.as_deref(), Some("Custody"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A refusal's JSON tells a client what happened in a few words and a stable code; the
+/// developer's hint, which names keys and the package's calls, is there in debug mode alone.
+#[tokio::test]
+async fn a_refusal_tells_a_client_little_and_the_developer_more() {
+    let app = |debug: &str| {
+        Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env("APP_DEBUG", debug)
+            .with_providers(|providers| {
+                providers.add(ChatServiceProvider::new());
+            })
+            .with_routing(|routing, _| {
+                routing.api(|route| {
+                    route.get("/refused", async || -> laravel::Result<()> {
+                        Err(Error::NotAMember {
+                            thread: laravel::str::uuid7(),
+                            participant: "customer kim@example.com".into(),
+                        }
+                        .into())
+                    });
+                });
+            })
+            .create()
+    };
+
+    let production = app("false");
+    let refused = production
+        .get("/api/refused")
+        .header("accept", "application/json")
+        .await;
+    refused.assert_forbidden();
+    assert_eq!(
+        refused.json(),
+        serde_json::json!({ "message": "Not a member of this thread", "code": "chat.not_a_member" })
+    );
+    let page = production.get("/api/refused").await;
+    assert!(page.text().contains("Not a member of this thread"));
+    assert!(!page.text().contains("kim@example.com"), "{}", page.text());
+
+    let debug = app("true")
+        .get("/api/refused")
+        .header("accept", "application/json")
+        .await;
+    let hint = debug.json()["hint"].as_str().unwrap_or_default().to_owned();
+    assert!(
+        hint.contains("customer kim@example.com") && hint.contains("thread.add_member(..)"),
+        "{hint}"
+    );
+}
+
+/// A route may return `members()` as it is: no member learns how far another has read.
+#[tokio::test]
+async fn members_never_say_how_far_another_has_read() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let (sam, alex) = (user("Sam").await, user("Alex").await);
+            let thread = Thread::create().by(&sam).members([&alex]).await?;
+            let message = thread.send(&sam, "Did you see this?").await?;
+            thread.mark_read(&alex, message.seq).await?;
+
+            let json = serde_json::to_value(thread.members().await?)?;
+
+            assert!(
+                json.as_array().is_some_and(|members| members
+                    .iter()
+                    .all(|member| member.get("read_seq").is_none())),
+                "{json}"
+            );
+            assert_eq!(json[1]["participant_id"], alex.id.to_string());
+            let own = thread.member(&alex).await?.expect("a member");
+            assert_eq!(own.read_seq, message.seq, "the app still reads Alex's own");
             Ok(())
         })
         .await

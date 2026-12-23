@@ -11,7 +11,7 @@ pub use config::ChatConfig;
 pub use error::Error;
 pub use models::{
     Attachment, HasConversations, Message, MessageRow, Messages, Participant, PendingAttachment,
-    PendingMessage, PendingThread, Reaction, Thread, ThreadRow, Threads,
+    PendingMember, PendingMessage, PendingThread, Reaction, Thread, ThreadRow, Threads,
 };
 pub use service_provider::ChatServiceProvider;
 

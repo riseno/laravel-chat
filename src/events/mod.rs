@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Participant;
+#[cfg(feature = "organization")]
+pub use crate::integrations::organization::InThreadOrganization;
 use crate::integrations::organization::hint_organization;
 
 /// The channel a member's hints go to, as the provider names it.
@@ -46,9 +48,9 @@ impl Hint {
             .iter()
             .map(|member| {
                 let name = channel(member);
+                // A failure, so a client sees "Server Error" and the log the member's key...
                 Channel::private(&name).map(|_| name.clone()).map_err(|error| {
-                    laravel::abort_with(
-                        500,
+                    laravel::Error::msg(
                         format!(
                             "{error}: the chat channel of {} {} is `{name}`. Name it with ChatServiceProvider::new().broadcast_to(|member| ..)",
                             member.participant_type, member.participant_id
@@ -89,6 +91,7 @@ macro_rules! hinted {
 
 hinted! {
     ThreadCreated => "chat.thread.created",
+    ThreadUpdated => "chat.thread.updated",
     MemberAdded => "chat.member.added",
     MemberRemoved => "chat.member.removed",
     MessageSent => "chat.message.sent",
@@ -105,6 +108,19 @@ hinted! {
 pub struct ThreadCreated {
     pub organization_id: i64,
     pub thread_id: Uuid,
+    #[serde(default)]
+    pub(crate) hint: Hint,
+}
+
+/// A member renamed a thread or changed its `meta`. Hinted as `chat.thread.updated` to every
+/// member, without the name: a client reads the thread again.
+#[derive(Clone, Debug, Event, Queueable)]
+#[event(broadcast)]
+pub struct ThreadUpdated {
+    pub organization_id: i64,
+    pub thread_id: Uuid,
+    pub updated_by_type: String,
+    pub updated_by_id: String,
     #[serde(default)]
     pub(crate) hint: Hint,
 }

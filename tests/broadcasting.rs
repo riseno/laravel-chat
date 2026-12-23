@@ -170,9 +170,17 @@ async fn without_broadcasting_events_still_reach_listeners() {
         .unwrap();
 }
 
+/// The failure names the member's key for the log, so a client gets "Server Error" alone.
 #[tokio::test]
-async fn a_key_that_cant_name_a_channel_says_how_to_name_it() {
-    let cluster = cluster(1).await;
+async fn a_key_that_cant_name_a_channel_says_how_to_name_it_in_the_log() {
+    let cluster = cluster_with(1, |url, _| {
+        application(url)
+            .with_env("APP_DEBUG", "false")
+            .with_providers(|providers| {
+                providers.add(ChatServiceProvider::new().broadcast());
+            })
+    })
+    .await;
     cluster
         .on(0, async || {
             let kim = customer("kim+orders@example.com").await;
@@ -185,6 +193,8 @@ async fn a_key_that_cant_name_a_channel_says_how_to_name_it() {
                 "{message}"
             );
             assert!(message.contains("broadcast_to"), "{message}");
+            assert_eq!(refused.status(), 500);
+            assert_eq!(laravel::errors::public_message(&refused), "Server Error");
             Ok(())
         })
         .await

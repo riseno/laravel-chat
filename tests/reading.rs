@@ -98,3 +98,37 @@ async fn seen_by_says_who_and_seen_only_whether_everyone_has() {
 async fn read_seq(thread: &Thread, member: &common::User) -> laravel::Result<i64> {
     Ok(thread.member(member).await?.expect("a member").read_seq)
 }
+
+#[tokio::test]
+async fn a_late_member_starts_caught_up_unless_the_history_stays_unread() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let (sam, kim, rose) = (user("Sam").await, user("Kim").await, user("Rose").await);
+            let thread = Thread::create().by(&sam).await?;
+            for n in 1..=3 {
+                thread.send(&sam, format!("Before {n}")).await?;
+            }
+
+            thread.add_member(&kim).await?;
+            thread.add_member(&rose).with_history_unread().await?;
+
+            assert_eq!(thread.unread_count(&kim).await?, 0, "caught up");
+            assert_eq!(read_seq(&thread, &kim).await?, 3);
+            assert_eq!(thread.unread_count(&rose).await?, 3, "everything unread");
+
+            // Brought back, Kim catches up again; Rose keeps the cursor she left with...
+            thread.mark_read(&rose, 1).await?;
+            thread.remove_member(&kim).await?;
+            thread.remove_member(&rose).await?;
+            thread.send(&sam, "While they were out").await?;
+            thread.add_member(&kim).await?;
+            thread.add_member(&rose).with_history_unread().await?;
+            assert_eq!(thread.unread_count(&kim).await?, 0);
+            assert_eq!(read_seq(&thread, &rose).await?, 1);
+            assert_eq!(thread.unread_count(&rose).await?, 3);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

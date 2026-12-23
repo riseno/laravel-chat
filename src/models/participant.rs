@@ -111,15 +111,21 @@ pub trait HasConversations: Model {
     }
 }
 
-/// A member of a thread, past or present, and how far they've read.
+/// A member of a thread, past or present, and how far they've read. A route may return
+/// [`members()`](crate::Thread::members) as they are: `read_seq` isn't serialized, so no member
+/// learns how far another has read; [`Message::seen`] and [`Message::seen_by`] say that.
 ///
 /// ```no_run
 /// # async fn example(thread: laravel_chat::Thread, alex: impl laravel_chat::HasConversations) -> laravel::Result<()> {
 /// for member in thread.members().await? {
-///     println!("{} {} has read up to {}", member.participant_type, member.participant_id, member.read_seq);
+///     println!("{} {}", member.participant_type, member.participant_id);
 /// }
+/// let read_up_to = thread.member(&alex).await?.map(|me| me.read_seq);   // Alex's own, for Alex
 /// # Ok(()) }
 /// ```
+///
+/// It's a model so the package can query it: change members through
+/// [`Thread`](crate::Thread), whose calls lock the thread and tell the members.
 #[cfg_attr(
     feature = "organization",
     laravel_organization::belongs_to_organization
@@ -136,7 +142,8 @@ pub struct Participant {
     pub participant_type: String,
     /// The model's key, as text.
     pub participant_id: String,
-    /// The `seq` of the last message they've read.
+    /// The `seq` of the last message they've read: not serialized.
+    #[serde(skip)]
     #[default]
     pub read_seq: i64,
     pub joined_at: Timestamp,

@@ -6,12 +6,16 @@
 
 mod common;
 
-use common::{User, base, cluster, cluster_with, error, organization, postgres, user};
+use std::sync::Mutex;
+
+use common::{User, application, base, cluster, cluster_with, error, organization, postgres, user};
 use laravel::db;
+use laravel::event::{Event, listener};
 use laravel::storage;
+use laravel_chat::events::{InThreadOrganization, ThreadUpdated};
 use laravel_chat::prelude::*;
 use laravel_chat::{MessageRow, ThreadRow};
-use laravel_organization::{OrganizationServiceProvider, without_organization_scope};
+use laravel_organization::{Organization, OrganizationServiceProvider, without_organization_scope};
 
 laravel::db::migrations!(fn rls_migrations = "tests/rls-migrations");
 
@@ -37,7 +41,7 @@ async fn each_organization_has_threads_of_its_own() {
         .scope(async || {
             globex
                 .execute(async || {
-                    assert!(Thread::find(thread.id).await?.is_none());
+                    assert!(Thread::find_in_organization(thread.id).await?.is_none());
                     assert!(sam.threads().await?.is_empty());
                     assert_eq!(
                         error(thread.send(&sam, "In Globex?").await),
@@ -297,8 +301,8 @@ async fn another_organizations_thread_and_messages_are_out_of_reach() {
                     assert_eq!(error(message.edit(&sam, "Rewritten").await), missing);
                     assert_eq!(error(message.delete(&sam).await), missing);
                     assert_eq!(error(thread.remove_member(&sam).await), missing);
-                    assert!(Thread::find(thread.id).await?.is_none());
-                    assert!(Message::find(message.id).await?.is_none());
+                    assert!(Thread::find_in_organization(thread.id).await?.is_none());
+                    assert!(Message::find_in_organization(message.id).await?.is_none());
                     assert!(thread.message(message.id).await?.is_none());
                     assert!(thread.messages().get().await?.is_empty());
                     assert!(thread.members().await?.is_empty());
@@ -311,7 +315,9 @@ async fn another_organizations_thread_and_messages_are_out_of_reach() {
                 .await?;
 
             acme.execute(async || {
-                let kept = Message::find(message.id).await?.expect("Acme's message");
+                let kept = Message::find_in_organization(message.id)
+                    .await?
+                    .expect("Acme's message");
                 assert_eq!(kept.body.as_deref(), Some("Acme only"));
                 assert_eq!(&kept.attachments[0].contents().await?[..], b"acme");
                 assert!(thread.has_member(&sam).await?);
@@ -341,7 +347,7 @@ async fn outside_an_organization_every_call_fails_closed() {
         .scope(async || {
             let mut message = message.clone();
             let refusals = [
-                Thread::find(thread.id).await.map(drop),
+                Thread::find_in_organization(thread.id).await.map(drop),
                 thread.send(&sam, "Outside").await.map(drop),
                 thread.messages().get().await.map(drop),
                 thread.message(message.id).await.map(drop),
@@ -352,7 +358,7 @@ async fn outside_an_organization_every_call_fails_closed() {
                 thread.mark_read(&sam, 1).await,
                 thread.unread_count(&sam).await.map(drop),
                 sam.threads().await.map(drop),
-                Message::find(message.id).await.map(drop),
+                Message::find_in_organization(message.id).await.map(drop),
                 message.seen().await.map(drop),
                 message.seen_by().await.map(drop),
                 message.react(&sam, "👍").await,
@@ -410,10 +416,66 @@ async fn another_organizations_message_id_is_taken_and_left_alone() {
         .unwrap();
     cluster
         .on(0, async || {
-            let kept = Message::find(id).await?.expect("Acme's message");
+            let kept = Message::find_in_organization(id)
+                .await?
+                .expect("Acme's message");
             assert_eq!(kept.body.as_deref(), Some("Acme's"));
             Ok(())
         })
         .await
         .unwrap();
+}
+
+/// What [`Renamed`] found, in the organization it ran in.
+static FOUND: Mutex<Vec<(Option<i64>, Option<String>)>> = Mutex::new(Vec::new());
+
+/// A queued listener as an app writes one: it loads the thread its event names.
+pub struct Renamed;
+
+#[listener(queued)]
+impl Renamed {
+    fn middleware(event: &ThreadUpdated) -> InThreadOrganization {
+        InThreadOrganization(event.organization_id)
+    }
+
+    async fn handle(event: Event<ThreadUpdated>) -> laravel::Result<()> {
+        let thread = Thread::find_in_organization(event.thread_id).await?;
+        let organization = Organization::current().map(|organization| organization.id);
+        FOUND
+            .lock()
+            .unwrap()
+            .push((organization, thread.and_then(|thread| thread.name)));
+        Ok(())
+    }
+}
+
+/// An event dispatched inside `organization.execute(..)`, as a scheduled command's is, reaches a
+/// queued listener without the organization (laravel-rust runs after-commit work in a task of its
+/// own), so `InThreadOrganization` takes it from the event.
+#[tokio::test]
+async fn a_queued_listener_runs_in_its_threads_organization_wherever_it_was_dispatched() {
+    let cluster = cluster_with(1, |url, _| {
+        application(url)
+            .with_providers(|providers| {
+                providers.add(ChatServiceProvider::new());
+            })
+            .with_events(|events, _| {
+                events.discover(env!("CARGO_CRATE_NAME"));
+            })
+    })
+    .await;
+
+    cluster
+        .on(0, async || {
+            let sam = user("Sam").await;
+            let mut thread = Thread::create().by(&sam).await?;
+            thread.rename(&sam, "School run").await
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *FOUND.lock().unwrap(),
+        [(Some(cluster.organization.id), Some("School run".to_owned()))]
+    );
 }

@@ -12,4 +12,4 @@ pub use participant::{HasConversations, Participant};
 pub use reaction::Reaction;
 pub use rows::{MessageRow, ThreadRow};
 pub use send::PendingMessage;
-pub use thread::{PendingThread, Thread, Threads};
+pub use thread::{PendingMember, PendingThread, Thread, Threads};

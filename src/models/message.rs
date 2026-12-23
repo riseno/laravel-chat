@@ -43,7 +43,7 @@ pub struct Message {
     /// The number of its latest change: sent, edited, deleted, or a reaction.
     pub changed_seq: i64,
     pub reply_to_id: Option<Uuid>,
-    /// Its text, `None` once deleted.
+    /// Its text, `None` for files alone and once deleted.
     pub body: Option<String>,
     pub attachments: Vec<Attachment>,
     pub reactions: Vec<Reaction>,
@@ -53,18 +53,21 @@ pub struct Message {
     pub updated_at: Timestamp,
 }
 
-impl From<&Message> for Uuid {
+/// So [`reply_to`](crate::PendingMessage::reply_to) takes a message as well as an ID.
+impl From<&Message> for Option<Uuid> {
     fn from(message: &Message) -> Self {
-        message.id
+        Some(message.id)
     }
 }
 
 impl Message {
-    /// The message with the ID `id` in the current organization.
+    /// The message with the ID `id` in the current organization, whoever asks: for jobs, such as a
+    /// queued listener that loads the message its event names. A route reads it through its
+    /// thread, with [`thread.message(id)`](crate::Thread::message).
     ///
     /// ```no_run
     /// # async fn example(id: laravel::str::Uuid) -> laravel::Result<()> {
-    /// let message = laravel_chat::Message::find(id).await?;
+    /// let message = laravel_chat::Message::find_in_organization(id).await?;
     /// # Ok(()) }
     /// ```
     ///
@@ -72,7 +75,7 @@ impl Message {
     ///
     /// When the database can't be read, and with the `organization` feature, when no
     /// organization is current or a body doesn't open with its key.
-    pub async fn find(id: Uuid) -> laravel::Result<Option<Self>> {
+    pub async fn find_in_organization(id: Uuid) -> laravel::Result<Option<Self>> {
         let rows = MessageRow::in_organization()?
             .filter(MessageRow::id.eq(id))
             .get()
@@ -116,7 +119,7 @@ impl Message {
 
     /// Change its body, when `by` is a member of its thread and
     /// [`HasConversations::can_edit_message`] lets it: by default, its author. It keeps its place
-    /// and files, and `edited_at` says when.
+    /// and files, and `edited_at` says when. An empty body, on a message with files, is `None`.
     ///
     /// ```no_run
     /// # async fn example(mut message: laravel_chat::Message, sam: impl laravel_chat::HasConversations) -> laravel::Result<()> {
@@ -140,7 +143,8 @@ impl Message {
         if body.is_empty() && self.attachments.is_empty() {
             return Err(Error::EmptyMessage.into());
         }
-        let sealed = Sealer::current().await?.seal(&body)?;
+        let sealer = Sealer::current().await?;
+        let sealed = (!body.is_empty()).then(|| sealer.seal(&body)).transpose()?;
         db::transaction_with_attempts(ATTEMPTS, async |_| {
             let (thread, row) = self.locked(&who).await?;
             if row.deleted_at.is_some() {
@@ -148,7 +152,7 @@ impl Message {
             }
             let seq = next_seq(&thread, false).await?;
             update!(self.row()? {
-                body: sealed.as_str(),
+                body: sealed.clone(),
                 edited_at: laravel::now(),
                 changed_seq: seq,
             })
@@ -445,7 +449,7 @@ impl Message {
     }
 
     async fn reload(&mut self) -> laravel::Result<()> {
-        *self = Self::find(self.id)
+        *self = Self::find_in_organization(self.id)
             .await?
             .ok_or(Error::MessageNotFound { message: self.id })?;
         Ok(())

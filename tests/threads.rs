@@ -4,6 +4,8 @@
 mod common;
 
 use common::{Agent, User, agent, cluster, customer, error, user};
+use laravel::broadcast;
+use laravel::db;
 use laravel::str::Uuid;
 use laravel::testing::prelude::*;
 use laravel_chat::prelude::*;
@@ -29,11 +31,13 @@ async fn a_thread_has_its_own_members_and_its_creator() {
             assert_eq!(thread.created_by_id, Some(sam.id.to_string()));
             assert!(thread.has_member(&alex).await? && !thread.has_member(&rose).await?);
             assert_eq!(
-                Thread::find(thread.id).await?.map(|found| found.id),
+                Thread::find_in_organization(thread.id)
+                    .await?
+                    .map(|found| found.id),
                 Some(thread.id)
             );
             assert!(matches!(
-                error(Thread::find_or_fail(laravel::str::uuid7()).await),
+                error(sam.threads().find_or_fail(laravel::str::uuid7()).await),
                 Error::ThreadNotFound { .. }
             ));
             Ok(())
@@ -71,7 +75,7 @@ async fn a_retried_create_makes_one_thread_on_any_server_and_anothers_id_is_refu
     );
     cluster
         .on(0, async || {
-            let thread = Thread::find_or_fail(id).await?;
+            let thread = Thread::find_in_organization(id).await?.expect("the thread");
             assert_eq!(thread.members().await?.len(), 2);
             assert_eq!(
                 error(Thread::create().id(id).by(&alex).await),
@@ -234,6 +238,76 @@ async fn participants_may_have_uuid_and_string_keys() {
                 .collect();
             assert_eq!(agents, [agent.id]);
             assert_eq!(customer.threads().await?.len(), 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_member_renames_a_thread_and_changes_its_meta() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let (sam, alex, rose) = (user("Sam").await, user("Alex").await, user("Rose").await);
+            let mut thread = Thread::create()
+                .name("Parents")
+                .by(&sam)
+                .members([&alex])
+                .await?;
+            thread.send(&sam, "Hello").await?;
+            let broadcasts = broadcast::fake();
+
+            thread.rename(&alex, "Pick-ups").await?;
+            thread
+                .update_meta(&sam, serde_json::json!({ "kind": "private" }))
+                .await?;
+
+            assert_eq!(thread.name.as_deref(), Some("Pick-ups"));
+            assert_eq!(thread.meta["kind"], "private");
+            assert_eq!(thread.seq, 1, "no message changed, so no seq");
+            let found = alex.threads().find_or_fail(thread.id).await?;
+            assert_eq!(
+                (found.name.as_deref(), &found.meta),
+                (Some("Pick-ups"), &thread.meta)
+            );
+            let (organization, id) = (thread.organization_id, thread.id);
+            let stored: Option<String> = db::query!(
+                "select name from chat_threads where organization_id = {organization} and id = {id}"
+            )
+            .scalar()
+            .await?;
+            assert!(!stored.unwrap_or_default().contains("Pick-ups"), "sealed");
+
+            let hints = broadcasts.broadcast_named("chat.thread.updated");
+            assert_eq!(hints.len(), 2);
+            assert_eq!(
+                hints[0].channels,
+                [
+                    format!("private-user.{}", sam.id),
+                    format!("private-user.{}", alex.id)
+                ]
+            );
+            let keys: Vec<&String> = hints[0].payload.as_object().unwrap().keys().collect();
+            assert!(
+                keys.iter()
+                    .all(|key| ["thread", "seq", "organization"].contains(&key.as_str())),
+                "IDs alone, never the name: {keys:?}"
+            );
+            assert_eq!(hints[0].payload["seq"], 1);
+
+            assert!(matches!(
+                error(thread.rename(&rose, "Mine now").await),
+                Error::NotAMember { .. }
+            ));
+            assert!(matches!(
+                error(thread.update_meta(&rose, serde_json::json!({})).await),
+                Error::NotAMember { .. }
+            ));
+            let kept = Thread::find_in_organization(thread.id)
+                .await?
+                .expect("the thread");
+            assert_eq!(kept.name.as_deref(), Some("Pick-ups"), "nothing changed");
             Ok(())
         })
         .await

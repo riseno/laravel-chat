@@ -52,7 +52,10 @@ async fn every_change_takes_its_own_seq_whichever_server_makes_it() {
             assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
             assert_eq!(messages[0].reactions.len(), 10);
             assert_eq!(
-                Thread::find_or_fail(thread.id).await?.seq,
+                Thread::find_in_organization(thread.id)
+                    .await?
+                    .expect("the thread")
+                    .seq,
                 41,
                 "41 changes, 41 numbers"
             );

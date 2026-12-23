@@ -21,3 +21,15 @@ The first version, for Laravel Rust 0.4, on SQLite, PostgreSQL and MySQL. The [R
 - `attachment.download()` serves a file as a download with `nosniff`, as its type only for images, audio and video, so an HTML or SVG file never runs as one of the app's pages.
 - Thread and file names are sealed as bodies are, and without the `organization` feature, bodies and names are sealed with `APP_KEY`.
 - On MySQL the tables compare text as written (`utf8mb4_0900_bin`), so keys that differ only in case or accents are different members, and `Message::author` and `Participant::model` load the model whose key is exactly the stored one.
+
+### From the dogfood test
+
+- A refusal's response says what happened in a few words, such as `Thread not found`, never the package's internals: to a JSON request, `{"message": .., "code": "chat.thread_not_found"}`, with `Error::code()` stable to match on. The developer's hint, `Error::hint()`, is in the body while `APP_DEBUG` is on. A key that can't name a channel is a `500` whose message only the log sees.
+- `members()` can go to a client as it is: a `Participant`'s `read_seq` isn't serialized, so no member learns how far another has read. `seen()` and `seen_by()` say that.
+- `thread.rename(&by, name)` and `thread.update_meta(&by, meta)`, for members, hinted as `chat.thread.updated` (`events::ThreadUpdated`).
+- A member added to a thread starts caught up: the history isn't unread for them. `thread.add_member(&kim).with_history_unread()` leaves it unread.
+- A message of files alone has no body (`None`), not `""`.
+- `.id(..)` and `.reply_to(..)` take an `Option` too, for a form's optional fields.
+- `Thread::find` is `Thread::find_in_organization` and `Message::find` is `Message::find_in_organization`, so the names say they don't ask who's reading; `Thread::find_or_fail` is gone, so `user.threads().find_or_fail(id)` is the only one.
+- With the `organization` feature, `events::InThreadOrganization(event.organization_id)` runs a chat event's queued listener in its organization, wherever the event was dispatched: inside `organization.execute(..)`, laravel-organization's `InOrganization` runs it in none.
+- Docs: the queued listener under the `organization` feature, channel authorization for an organization's participants on tokens, testing channel authorization, late members, that threads aren't deleted outside a purge, that the row models aren't for writing, and pinning a `laravel new` app to `laravel-rust` 0.4.0.

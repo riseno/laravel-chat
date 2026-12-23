@@ -8,7 +8,11 @@ Support desks, team chat, marketplaces and family apps all need the same convers
 
 ## Installation
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL.
+Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL. `laravel new` scaffolds a `laravel-rust` 0.5 app now: pin it to 0.4.0, which laravel-organization 0.4 needs too (the 0.5 template builds on 0.4.0 unchanged):
+
+```toml
+laravel-rust = { version = "=0.4.0", features = ["database-postgres"] }
+```
 
 ```toml
 [dependencies]
@@ -30,7 +34,7 @@ impl HasConversations for User {}                            // any key: i64, u6
 
 // Threads with their own members
 let thread = Thread::create().name("Parents").by(&sam).members([&alex]).await?;
-thread.add_member(&rose).await?;
+thread.add_member(&rose).await?;                             // caught up: the history isn't unread
 let inbox = alex.threads().limit(50).await?;                 // the latest active first
 let thread = alex.threads().find_or_fail(id).await?;         // a route's start: a 404 for others
 
@@ -106,15 +110,20 @@ thread.add_member(&rose).await?;                // or brings her back
 thread.remove_member(&rose).await?;             // her messages stay
 let members = thread.members().await?;          // Vec<Participant>, in the order they joined
 let yes = thread.has_member(&alex).await?;
-let found = alex.threads().find_or_fail(id).await?;   // Alex's, or a 404
+let mut found = alex.threads().find_or_fail(id).await?;   // Alex's, or a 404
+found.rename(&alex, "Pick-ups").await?;         // a member's change, hinted as chat.thread.updated
+found.update_meta(&alex, serde_json::json!({ "kind": "family" })).await?;
 # Ok(()) }
 ```
 
 - `user.threads()` lists a participant's threads, the latest active first (by its last message, or when it was made): await it, or narrow it with `.limit(50)`, `.paginate(25)`, `.find(id)` and `.find_or_fail(id)`. Threads it left, or was taken out of, aren't among them.
-- `Thread::find(id)` and `Thread::find_or_fail(id)` find a thread whoever asks, for jobs and admin screens; a route finds it through its user.
-- The same `.id(..)` from the same creator returns the thread made first, from any server; from anyone else it's `Error::IdTaken`, a `409`. Name the creator with `.by(..)` whenever a client sends the ID: without a creator, the ID returns whichever thread was made with it and none.
+- `Thread::find_in_organization(id)` finds a thread whoever asks, for jobs and admin screens; a route finds it through its user.
+- The same `.id(..)` from the same creator returns the thread made first, from any server; from anyone else it's `Error::IdTaken`, a `409`. Name the creator with `.by(..)` whenever a client sends the ID: without a creator, the ID returns whichever thread was made with it and none. `.id(..)` takes an `Option` too, as a form's optional field is: `None` makes a new UUIDv7.
 - The name is sealed, as bodies are. `meta` is the application's own JSON, such as what a support thread is about, stored as given so a report can query it: keep private text out of it.
+- A member renames a thread with `thread.rename(&by, name)` and replaces its `meta` with `thread.update_meta(&by, meta)`; anyone else gets `Error::NotAMember`. Like a membership change, neither takes a `seq`, as no message changed: the hint `chat.thread.updated` tells the members to read the thread again.
+- A member added later starts caught up: the messages sent before aren't unread for them, and they count among those who've read them in `seen()` and `seen_by()`. For a member who should find the history unread, as if they'd been there from the start, add them with `thread.add_member(&kim).with_history_unread()`: a new member's cursor starts at `0`, and one brought back keeps the cursor they left with. Either way, a member reads the whole history.
 - Members can be any models, and the package doesn't check them against anything: a route that adds one checks that the user may add them, and with the `organization` feature, that they belong to the organization.
+- A thread isn't deleted: take its members out to close it. With the `organization` feature, a purge deletes an organization's threads with the rest.
 
 ## Sending
 
@@ -129,7 +138,8 @@ let answer = thread.send(&alex, "Yes").reply_to(&question).await?;
 ```
 
 - **Retries are safe.** A phone makes a UUID for each message and sends it with `.id(..)`: the same ID from the same author in the same thread returns the message sent first, on any server, with no second `seq` or event. The same ID from someone else, or in another thread, is `Error::IdTaken`. Without `.id(..)`, a message gets a new UUIDv7.
-- **Members only:** a sender who isn't a member now, or never was, gets `Error::NotAMember`, a `403`, before any file is written or any retry read back. A message needs a body or a file, else `Error::EmptyMessage`, a `422`.
+- **Members only:** a sender who isn't a member now, or never was, gets `Error::NotAMember`, a `403`, before any file is written or any retry read back. A message needs a body or a file, else `Error::EmptyMessage`, a `422`; a message of files alone, sent with `""`, has no body (`None`, `null` in JSON).
+- `.id(..)` and `.reply_to(..)` take an `Option` too, so a form's optional fields go straight in: `thread.send(&me, body).id(input.id).reply_to(input.reply_to)`.
 - **Replies** name a message of the same thread, by `&message` or its ID; another thread's is `Error::ReplyElsewhere`.
 - Sending moves the author's read cursor to their message, and makes the thread the latest active.
 
@@ -208,11 +218,11 @@ let page = thread.messages().latest().paginate(25).await?;                 // ?p
 ```
 
 - A client keeps the largest `changed_seq` it has seen (or the thread's `seq`) and asks for `since(it)` when it comes back or gets a hint: it gets each changed message once, in the order they changed, tombstones included, so it misses nothing.
-- Messages come with their `attachments` and `reactions`, bodies opened. `thread.message(id)` and `thread.last_message()` read one; `Message::find(id)`, like `Thread::find`, reads one whoever asks.
+- Messages come with their `attachments` and `reactions`, bodies opened. `thread.message(id)` and `thread.last_message()` read one; `Message::find_in_organization(id)`, like `Thread::find_in_organization`, reads one whoever asks, for jobs.
 
 ### Reading in a route
 
-Every read starts from the user, so someone who isn't a member, or was taken out, reads nothing: not the thread, its messages, its members or its files.
+Every read starts from the user, so someone who isn't a member, or was taken out, reads nothing: not the thread, its messages, its members or its files. `Thread::find_in_organization` and `Message::find_in_organization` are for jobs: their names say they don't ask who's reading.
 
 ```rust,no_run
 # use laravel::http::Download;
@@ -230,6 +240,16 @@ async fn file(user: impl HasConversations, thread: Uuid, message: Uuid, file: us
 }
 ```
 
+### Refusals in a response
+
+A refusal answers with its status and a short message for the user, never the package's internals. To a JSON request, `ChatServiceProvider` renders it with a code to match on:
+
+```json
+{ "message": "Not a member of this thread", "code": "chat.not_a_member" }
+```
+
+With `APP_DEBUG` on, the body also has a `"hint"` for the developer, naming keys and saying what to do next, such as `user 42 isn't a member of thread 0193…: add them with thread.add_member(..) first`; `error.hint()` gives it too. A page shows the status's reason, or a `403`'s message. An application's own `errors.render::<laravel_chat::Error>(..)` in `with_errors` replaces this. [`docs/api.md`](docs/api.md#error) lists every code.
+
 ## Read cursors and seen
 
 Each member has a read cursor, a `seq`; reading takes no `seq` of its own, so it changes nothing others catch up on.
@@ -245,6 +265,8 @@ let readers = message.seen_by().await?;           // who, for apps that show it
 ```
 
 `seen()` is the quiet "seen": true once every member but the author has read the message, and false while the author is alone. It never says who; in a thread of two, it can't help saying that the other one did.
+
+A `Participant`'s `read_seq` isn't serialized, so a route can return `thread.members()` without telling one member how far another has read. A member's own cursor is `thread.member(&me).await?.map(|me| me.read_seq)`, for "jump to the first unread".
 
 ## Hints over Reverb
 
@@ -273,11 +295,37 @@ async fn own(Params(id): Params<u64>, user: Authenticated<User>) -> bool {
 }
 ```
 
-- A hint is `{"thread": "<uuid>", "seq": 12, "message": "<uuid>"}`, with `"organization": "<slug>"` under the `organization` feature. Its name says what changed: `chat.message.sent`, `.edited`, `.deleted`, `chat.reaction.added`, `.removed`, `chat.thread.created`, `.read`, `chat.member.added`, `.removed`.
+- A hint is `{"thread": "<uuid>", "seq": 12, "message": "<uuid>"}`, with `"organization": "<slug>"` under the `organization` feature. Its name says what changed: `chat.message.sent`, `.edited`, `.deleted`, `chat.reaction.added`, `.removed`, `chat.thread.created`, `.updated`, `.read`, `chat.member.added`, `.removed`.
 - The hint goes to the thread's members when it's written, so taking someone out of a thread stops their hints at once; `chat.member.removed` reaches them too. `chat.thread.read` carries the thread's `seq`, not who read it.
 - Hints are nudges: one can be lost, as a socket drops or a publish fails, so a client always catches up with `since(..)`.
 - Broadcasts go through the queue, after the transaction commits, as the framework delivers them; set `BROADCAST_QUEUE_CONNECTION` to a Redis queue for hints without the database queue's poll.
-- A key that can't be part of a channel name (ASCII letters, digits and `_-=@,.;`), as an email with a `+`, fails the write that would add it, saying so, so it never joins a thread: name such channels with `broadcast_to`. A channel route's `{id}` is one segment between dots, so a key with a dot, as most emails, needs `broadcast_to` too, with a name no two keys share, such as `format!("customer.{}", member.participant_id.replace('=', "=3D").replace('.', "=2E"))`; the channel route encodes the user's key the same way to compare it.
+- A key that can't be part of a channel name (ASCII letters, digits and `_-=@,.;`), as an email with a `+`, fails the write that would add it, a `500` whose message for the log says so, so it never joins a thread: name such channels with `broadcast_to`. A channel route's `{id}` is one segment between dots, so a key with a dot, as most emails, needs `broadcast_to` too, with a name no two keys share, such as `format!("customer.{}", member.participant_id.replace('=', "=3D").replace('.', "=2E"))`; the channel route encodes the user's key the same way to compare it.
+
+#### Participants inside an organization, on tokens
+
+When the participant is a model of the organization, such as a family's `Person`, and phones sign in with tokens (laravel-sanctum), two things differ from the web example above:
+
+- Echo's `/broadcasting/auth` is in the web group, with sessions. Route the channels again in the API group, behind the token guard: `let mut channels = Channels::default(); routes::channels::routes(&mut channels); route.post("/broadcasting/auth", channels).middleware(authenticate::<User>());`, and point Echo's `authEndpoint` at `/api/broadcasting/auth`.
+- The authorization request runs in no organization, so the channel handler looks the person up across them, and compares the user:
+
+```rust,no_run
+# #[cfg(feature = "organization")]
+# mod example {
+# use laravel::prelude::*;
+# use laravel::str::Uuid;
+# use laravel_organization::prelude::*;
+# use laravel_organization::rls;
+# #[laravel::model::model] #[derive(laravel::auth::Authenticatable)] pub struct User { pub id: i64, #[serde(skip)] pub password: laravel::hash::PasswordHash, #[serde(skip)] pub remember_token: Option<laravel::auth::RememberToken> }
+# #[belongs_to_organization] #[laravel::model::model(table = "people")] pub struct Person { pub id: Uuid, pub organization_id: i64, pub user_id: i64 }
+// src/routes/channels.rs: channel.private("person.{id}", own_person)
+async fn own_person(Params(id): Params<Uuid>, user: Authenticated<User>) -> laravel::Result<bool> {
+    let person = rls::bypass(|| Person::without_organization_scope().filter(Person::id.eq(id)).first()).await?;
+    Ok(person.is_some_and(|person| person.user_id == user.id))
+}
+# }
+```
+
+In tests, `/broadcasting/auth` needs a connection that can sign: with the tests' `BROADCAST_CONNECTION=discard`, the framework answers every channel with a `403` and never runs the handler, so a channel test sets `BROADCAST_CONNECTION=reverb` and dummy `REVERB_APP_ID`, `REVERB_APP_KEY` and `REVERB_APP_SECRET`.
 
 ## Events
 
@@ -286,6 +334,7 @@ Each change dispatches an event with IDs alone, and a reaction's emoji, safe to 
 | Event | When | Fields besides `organization_id` and `thread_id` |
 | --- | --- | --- |
 | `ThreadCreated` | A thread was made | — |
+| `ThreadUpdated` | A member renamed it or changed its `meta` | `updated_by_type`, `updated_by_id` |
 | `MemberAdded`, `MemberRemoved` | Someone joined, came back, left or was removed | `participant_type`, `participant_id` |
 | `MessageSent` | A message was sent, once per ID | `message_id`, `seq`, `author_type`, `author_id`, `reply_to_id` |
 | `MessageEdited` | A body changed | `message_id`, `seq`, `editor_type`, `editor_id` |
@@ -294,16 +343,34 @@ Each change dispatches an event with IDs alone, and a reaction's emoji, safe to 
 | `ThreadRead` | A read cursor moved forward | `participant_type`, `participant_id`, `read_seq` |
 
 ```rust,no_run
-# use laravel::event::{Event, listener};
-# use laravel_chat::events::MessageSent;
+# #[cfg(feature = "organization")]
+# mod example {
+use laravel::event::{Event, listener};
+use laravel_chat::Message;
+use laravel_chat::events::{InThreadOrganization, MessageSent};
+
+pub struct PushNewMessage;
+
 #[listener(queued)]
-pub async fn push_it(event: Event<MessageSent>) -> laravel::Result<()> {
-    // Load the message by event.message_id in the job, so its text never sits in the queue...
-    Ok(())
+impl PushNewMessage {
+    // The `organization` feature's: the job runs in the thread's organization...
+    fn middleware(event: &MessageSent) -> InThreadOrganization {
+        InThreadOrganization(event.organization_id)
+    }
+
+    async fn handle(event: Event<MessageSent>) -> laravel::Result<()> {
+        // Loaded in the job, so its text never sits in the queue...
+        let message = Message::find_in_organization(event.message_id).await?;
+        Ok(())
+    }
 }
+# }
 ```
 
 They're in `laravel_chat::events`. Inside a transaction they wait for its commit, as the framework's events do.
+
+- Without the `organization` feature, leave `middleware` out.
+- With it, use `InThreadOrganization`, not laravel-organization's `InOrganization`: an event dispatched inside `organization.execute(..)`, as a scheduled command's message is, reaches its queued listeners without the organization, as laravel-rust 0.4 runs after-commit work in a task of its own, outside `execute`. `InThreadOrganization` takes the organization from the event, wherever it was dispatched, and fails the job for good once the organization is trashed, deleted or suspended.
 
 ## Organizations
 
@@ -313,7 +380,7 @@ With the `organization` feature, each laravel-organization `Organization` has th
 laravel-chat = { version = "0.1", features = ["organization"] }
 ```
 
-- **Chat runs in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization`, or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is written without one. Another organization's thread is `Error::ThreadNotFound`, and its IDs are `Error::IdTaken`, without saying whose.
+- **Chat runs in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization` (a chat event's queued listener with `InThreadOrganization`, as [Events](#events) shows), or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is written without one. Another organization's thread is `Error::ThreadNotFound`, and its IDs are `Error::IdTaken`, without saying whose.
 - **Sealed:** bodies and the names of threads and files with `laravel_organization::encrypter()`, and files with `storage().encrypted()`, under `organizations/{id}/chat/`. A purge destroys the key and deletes the rows and the files on the default disk, so what was sealed can't be read again; delete those on another `CHAT_DISK` in an `OrganizationPurged` listener. This is encryption at rest that the server can read, not end-to-end.
 - **Row-level security** on PostgreSQL: the tables are scoped, so turn it on for them in a migration of yours:
 
@@ -360,6 +427,7 @@ The package's own tests run with `cargo test --features laravel/database-sqlite`
 - **A server that stops** between writing a message's files and its row leaves the files unnamed on the disk, until a purge with the `organization` feature.
 - **Without the `organization` feature,** bodies and names are sealed with `APP_KEY`: rotate it with the old key in `APP_PREVIOUS_KEYS`, and keep it there. Files are stored as given, so use a disk that encrypts them, such as S3 with SSE-KMS.
 - **No limits but reactions:** a body, a file, the files of a message and the members of a thread are as big as your routes let them be.
+- **Threads aren't deleted,** outside an organization's purge: take the members out to close one.
 
 ## License
 

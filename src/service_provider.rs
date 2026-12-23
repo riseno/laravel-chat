@@ -4,14 +4,16 @@ use std::sync::Arc;
 use laravel::config::{Config, Env};
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
+use laravel::http::Json;
+use serde_json::json;
 
-use crate::Participant;
 use crate::events::Channels;
+use crate::{Error, Participant};
 
 laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
-/// Registers chat: the `chat_*` migrations and, with [`broadcast`](Self::broadcast), hints on
-/// each member's private channel.
+/// Registers chat: the `chat_*` migrations, a JSON body for the package's [`Error`]s, and, with
+/// [`broadcast`](Self::broadcast), hints on each member's private channel.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -90,6 +92,17 @@ impl ServiceProvider for ChatServiceProvider {
         app.migrations().add(migrations());
         app.instance(Settings {
             broadcast: self.broadcast.clone(),
+        });
+        // The short message and the code for a client, the hint for the developer alone...
+        app.errors().render(|error: &Error, request, status| {
+            if !request.expects_json() {
+                return None;
+            }
+            let mut body = json!({ "message": error.to_string(), "code": error.code() });
+            if laravel::config().app.debug {
+                body["hint"] = json!(error.hint());
+            }
+            Some((status, Json(body)))
         });
     }
 }

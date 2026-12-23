@@ -13,6 +13,10 @@ use crate::models::participant::Who;
 /// }
 /// # }
 /// ```
+///
+/// It's a model so the package can query it: change reactions with
+/// [`Message::react`](crate::Message::react) and [`Message::unreact`](crate::Message::unreact),
+/// which lock the thread and number the change.
 #[cfg_attr(
     feature = "organization",
     laravel_organization::belongs_to_organization

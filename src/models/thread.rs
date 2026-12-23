@@ -9,7 +9,7 @@ use laravel::time::Timestamp;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::events::{Hint, MemberAdded, MemberRemoved, ThreadCreated, ThreadRead};
+use crate::events::{Hint, MemberAdded, MemberRemoved, ThreadCreated, ThreadRead, ThreadUpdated};
 use crate::integrations::organization::{Sealer, organization};
 use crate::models::participant::Who;
 use crate::{
@@ -96,11 +96,11 @@ impl Thread {
 
     /// The thread with the ID `id` in the current organization, whoever asks: for jobs and admin
     /// screens. A route finds it through its user, with
-    /// [`user.threads().find_or_fail(id)`](Threads::find_or_fail).
+    /// [`user.threads().find_or_fail(id)`](Threads::find_or_fail), so anyone else gets a `404`.
     ///
     /// ```no_run
     /// # async fn example(id: laravel::str::Uuid) -> laravel::Result<()> {
-    /// let thread = laravel_chat::Thread::find(id).await?;
+    /// let thread = laravel_chat::Thread::find_in_organization(id).await?;
     /// # Ok(()) }
     /// ```
     ///
@@ -108,29 +108,12 @@ impl Thread {
     ///
     /// When the database can't be read, and with the `organization` feature, when no
     /// organization is current.
-    pub async fn find(id: Uuid) -> laravel::Result<Option<Self>> {
+    pub async fn find_in_organization(id: Uuid) -> laravel::Result<Option<Self>> {
         let rows = ThreadRow::in_organization()?
             .filter(ThreadRow::id.eq(id))
             .get()
             .await?;
         Ok(open(rows).await?.pop())
-    }
-
-    /// The thread with the ID `id`, whoever asks, or [`Error::ThreadNotFound`], a `404`.
-    ///
-    /// ```no_run
-    /// # async fn example(id: laravel::str::Uuid) -> laravel::Result<()> {
-    /// let thread = laravel_chat::Thread::find_or_fail(id).await?;
-    /// # Ok(()) }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`Error::ThreadNotFound`], and [`find`](Self::find)'s.
-    pub async fn find_or_fail(id: Uuid) -> laravel::Result<Self> {
-        Self::find(id)
-            .await?
-            .ok_or_else(|| Error::ThreadNotFound { thread: id }.into())
     }
 
     /// Start a message from `by`, a member: await it to send it.
@@ -169,7 +152,7 @@ impl Thread {
     ///
     /// When the database can't be read.
     pub async fn message(&self, id: Uuid) -> laravel::Result<Option<Message>> {
-        Message::find(id)
+        Message::find_in_organization(id)
             .await
             .map(|message| message.filter(|message| message.thread_id == self.id))
     }
@@ -236,53 +219,21 @@ impl Thread {
         Ok(self.member(model).await?.is_some())
     }
 
-    /// Add `model` to the members, or bring it back. A member already is one.
+    /// Add `model` to the members, or bring it back; a member already is one. It starts caught up:
+    /// the messages sent before aren't unread for it, and it counts among those who've read them.
+    /// [`with_history_unread`](PendingMember::with_history_unread) leaves them unread.
     ///
     /// ```no_run
     /// # async fn example(thread: laravel_chat::Thread, rose: impl laravel_chat::HasConversations) -> laravel::Result<()> {
     /// thread.add_member(&rose).await?;
     /// # Ok(()) }
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// [`Error::ThreadNotFound`], and the database's.
-    pub async fn add_member<M: HasConversations>(&self, model: &M) -> laravel::Result<()> {
-        let who = Who::of(model);
-        db::transaction_with_attempts(ATTEMPTS, async |_| {
-            let thread = lock(self.id).await?;
-            let now: Timestamp = laravel::now().into();
-            match find_participant(self.id, &who).await? {
-                Some(member) if member.left_at.is_none() => return Ok(()),
-                Some(member) => {
-                    update!(Participant::in_organization()?.filter(Participant::id.eq(member.id)) {
-                        left_at: None::<Timestamp>,
-                        joined_at: now,
-                    })
-                    .await?;
-                }
-                None => {
-                    create!(Participant {
-                        thread_id: self.id,
-                        participant_type: &who.kind,
-                        participant_id: &who.id,
-                        joined_at: now,
-                    })
-                    .await?;
-                }
-            }
-            let members = members_of(self.id).await?;
-            MemberAdded {
-                organization_id: thread.organization_id,
-                thread_id: self.id,
-                participant_type: who.kind.clone(),
-                participant_id: who.id.clone(),
-                hint: Hint::to(&members, self.id, thread.seq, None).await?,
-            }
-            .dispatch()
-            .await
-        })
-        .await
+    pub fn add_member<M: HasConversations>(&self, model: &M) -> PendingMember {
+        PendingMember {
+            thread: self.id,
+            who: Who::of(model),
+            history_unread: false,
+        }
     }
 
     /// Take `model` out of the members. Its messages stay, and it may be added again.
@@ -322,6 +273,82 @@ impl Thread {
             .await
         })
         .await
+    }
+
+    /// Rename it, as `by`, a member. The name is sealed, as bodies are. Hinted as
+    /// `chat.thread.updated`.
+    ///
+    /// ```no_run
+    /// # async fn example(mut thread: laravel_chat::Thread, sam: impl laravel_chat::HasConversations) -> laravel::Result<()> {
+    /// thread.rename(&sam, "Parents only").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotAMember`], [`Error::ThreadNotFound`], and the database's.
+    pub async fn rename<M: HasConversations>(
+        &mut self,
+        by: &M,
+        name: impl Into<String>,
+    ) -> laravel::Result<()> {
+        let name = Sealer::current().await?.seal(&name.into())?;
+        self.update(&Who::of(by), Some(&name), None).await
+    }
+
+    /// Replace its `meta`, the application's own details, as `by`, a member. Stored as given, never
+    /// sealed. Hinted as `chat.thread.updated`.
+    ///
+    /// ```no_run
+    /// # async fn example(mut thread: laravel_chat::Thread, sam: impl laravel_chat::HasConversations) -> laravel::Result<()> {
+    /// thread.update_meta(&sam, serde_json::json!({ "kind": "private" })).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotAMember`], [`Error::ThreadNotFound`], and the database's.
+    pub async fn update_meta<M: HasConversations>(
+        &mut self,
+        by: &M,
+        meta: Value,
+    ) -> laravel::Result<()> {
+        self.update(&Who::of(by), None, Some(&meta)).await
+    }
+
+    /// Writes its sealed name or its meta, for `who`, a member, and reads it back. Like a
+    /// membership change, it takes the lock but no `seq`: no message changed.
+    async fn update(
+        &mut self,
+        who: &Who,
+        name: Option<&str>,
+        meta: Option<&Value>,
+    ) -> laravel::Result<()> {
+        db::transaction_with_attempts(ATTEMPTS, async |_| {
+            let thread = lock(self.id).await?;
+            membership(self.id, who).await?;
+            let query = ThreadRow::in_organization()?.filter(ThreadRow::id.eq(self.id));
+            if let Some(name) = name {
+                update!(query.clone() { name: name }).await?;
+            }
+            if let Some(meta) = meta {
+                update!(query { meta: meta.clone() }).await?;
+            }
+            ThreadUpdated {
+                organization_id: thread.organization_id,
+                thread_id: self.id,
+                updated_by_type: who.kind.clone(),
+                updated_by_id: who.id.clone(),
+                hint: Hint::to(&members_of(self.id).await?, self.id, thread.seq, None).await?,
+            }
+            .dispatch()
+            .await
+        })
+        .await?;
+        *self = Self::find_in_organization(self.id)
+            .await?
+            .ok_or(Error::ThreadNotFound { thread: self.id })?;
+        Ok(())
     }
 
     /// Move `by`'s read cursor to `up_to`, a message's `seq`: forward only, and no further than
@@ -541,15 +568,16 @@ pub struct PendingThread {
 
 impl PendingThread {
     /// Make it with the ID a client made, so a retry gets the same thread instead of a second
-    /// one. Without it, the thread gets a new UUIDv7. Name its creator with [`by`](Self::by):
-    /// without one, the ID returns whichever thread was made with it and no creator.
+    /// one. Without it, or with `None`, the thread gets a new UUIDv7. Name its creator with
+    /// [`by`](Self::by): without one, the ID returns whichever thread was made with it and no
+    /// creator.
     ///
     /// ```
-    /// # let client_id = laravel::str::uuid7();
-    /// let thread = laravel_chat::Thread::create().id(client_id);
+    /// # let client_id: Option<laravel::str::Uuid> = Some(laravel::str::uuid7());
+    /// let thread = laravel_chat::Thread::create().id(client_id);   // a form's optional `id`
     /// ```
-    pub fn id(mut self, id: Uuid) -> Self {
-        self.id = Some(id);
+    pub fn id(mut self, id: impl Into<Option<Uuid>>) -> Self {
+        self.id = id.into();
         self
     }
 
@@ -675,7 +703,7 @@ impl PendingThread {
 
     /// The thread `id`, when this create made it before: a retry. Another's is refused.
     async fn made_already(&self, id: Uuid) -> laravel::Result<Option<Thread>> {
-        let Some(thread) = Thread::find(id).await? else {
+        let Some(thread) = Thread::find_in_organization(id).await? else {
             return Ok(None);
         };
         let by = self.by.as_ref();
@@ -695,6 +723,89 @@ impl IntoFuture for PendingThread {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(self.make())
+    }
+}
+
+/// A member on its way into a thread, which [`Thread::add_member`] returns: await it to add them.
+/// Awaiting it fails with [`Error::ThreadNotFound`], and the database's errors.
+#[derive(Clone, Debug)]
+#[must_use = "a member is added when it's awaited"]
+pub struct PendingMember {
+    thread: Uuid,
+    who: Who,
+    history_unread: bool,
+}
+
+impl PendingMember {
+    /// Leave the messages sent before it joined unread, as they'd be for a member from the
+    /// start: a new member's read cursor starts at `0`, and one brought back keeps the cursor it
+    /// left with.
+    ///
+    /// ```no_run
+    /// # async fn example(thread: laravel_chat::Thread, kim: impl laravel_chat::HasConversations) -> laravel::Result<()> {
+    /// thread.add_member(&kim).with_history_unread().await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn with_history_unread(mut self) -> Self {
+        self.history_unread = true;
+        self
+    }
+
+    async fn add(self) -> laravel::Result<()> {
+        let who = &self.who;
+        db::transaction_with_attempts(ATTEMPTS, async |_| {
+            let thread = lock(self.thread).await?;
+            let now: Timestamp = laravel::now().into();
+            // Caught up, unless the history stays unread...
+            let read_seq = |kept: i64| {
+                if self.history_unread {
+                    kept
+                } else {
+                    thread.seq
+                }
+            };
+            match find_participant(self.thread, who).await? {
+                Some(member) if member.left_at.is_none() => return Ok(()),
+                Some(member) => {
+                    update!(Participant::in_organization()?.filter(Participant::id.eq(member.id)) {
+                        left_at: None::<Timestamp>,
+                        joined_at: now,
+                        read_seq: read_seq(member.read_seq),
+                    })
+                    .await?;
+                }
+                None => {
+                    create!(Participant {
+                        thread_id: self.thread,
+                        participant_type: &who.kind,
+                        participant_id: &who.id,
+                        read_seq: read_seq(0),
+                        joined_at: now,
+                    })
+                    .await?;
+                }
+            }
+            let members = members_of(self.thread).await?;
+            MemberAdded {
+                organization_id: thread.organization_id,
+                thread_id: self.thread,
+                participant_type: who.kind.clone(),
+                participant_id: who.id.clone(),
+                hint: Hint::to(&members, self.thread, thread.seq, None).await?,
+            }
+            .dispatch()
+            .await
+        })
+        .await
+    }
+}
+
+impl IntoFuture for PendingMember {
+    type Output = laravel::Result<()>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.add())
     }
 }
 
