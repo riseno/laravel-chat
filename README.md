@@ -8,7 +8,7 @@ Support desks, team chat, marketplaces and family apps all need the same convers
 
 ## Installation
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL. `laravel new` scaffolds a `laravel-rust` 0.5 app now: pin it to 0.4.0, which laravel-organization 0.4 needs too (the 0.5 template builds on 0.4.0 unchanged):
+Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL. 0.1 stays on `laravel-rust` `=0.4.0` and laravel-organization 0.4 for now. `laravel new` scaffolds a `laravel-rust` 0.5 app now: pin it to 0.4.0, which laravel-organization 0.4 needs too (the 0.5 template builds on 0.4.0 unchanged):
 
 ```toml
 laravel-rust = { version = "=0.4.0", features = ["database-postgres"] }
