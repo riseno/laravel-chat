@@ -2,6 +2,12 @@
 //! [`ChatServiceProvider::broadcast`](crate::ChatServiceProvider::broadcast), each one is also a
 //! hint on every member's private channel: the thread, its `seq`, and the message, if any, so
 //! the member's client catches up with [`Thread::messages`](crate::Thread::messages).
+//!
+//! Each runs its listeners as it's dispatched, inside the change's transaction. A queued
+//! listener's job is made then and pushed once the transaction commits, so with the
+//! `organization` feature, laravel-organization's `InOrganization` runs it in the thread's
+//! organization. A listener that isn't queued runs under the thread's lock, and its error undoes
+//! the change.
 
 use std::sync::Arc;
 
@@ -13,8 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Participant;
-#[cfg(feature = "organization")]
-pub use crate::integrations::organization::InThreadOrganization;
 use crate::integrations::organization::hint_organization;
 
 /// The channel a member's hints go to, as the provider names it.
@@ -104,7 +108,7 @@ hinted! {
 
 /// A thread was made, with its first members. Hinted as `chat.thread.created` to them.
 #[derive(Clone, Debug, Event, Queueable)]
-#[event(broadcast)]
+#[event(broadcast, at_dispatch)]
 pub struct ThreadCreated {
     pub organization_id: i64,
     pub thread_id: Uuid,
@@ -115,7 +119,7 @@ pub struct ThreadCreated {
 /// A member renamed a thread or changed its `meta`. Hinted as `chat.thread.updated` to every
 /// member, without the name: a client reads the thread again.
 #[derive(Clone, Debug, Event, Queueable)]
-#[event(broadcast)]
+#[event(broadcast, at_dispatch)]
 pub struct ThreadUpdated {
     pub organization_id: i64,
     pub thread_id: Uuid,
@@ -127,7 +131,7 @@ pub struct ThreadUpdated {
 
 /// Someone joined a thread, or came back to it. Hinted as `chat.member.added` to every member.
 #[derive(Clone, Debug, Event, Queueable)]
-#[event(broadcast)]
+#[event(broadcast, at_dispatch)]
 pub struct MemberAdded {
     pub organization_id: i64,
     pub thread_id: Uuid,
@@ -140,7 +144,7 @@ pub struct MemberAdded {
 /// Someone left a thread or was removed. Hinted as `chat.member.removed` to the members and to
 /// them.
 #[derive(Clone, Debug, Event, Queueable)]
-#[event(broadcast)]
+#[event(broadcast, at_dispatch)]
 pub struct MemberRemoved {
     pub organization_id: i64,
     pub thread_id: Uuid,
@@ -153,7 +157,7 @@ pub struct MemberRemoved {
 /// A message was sent: once per message, however often its client sent it. Hinted as
 /// `chat.message.sent`.
 #[derive(Clone, Debug, Event, Queueable)]
-#[event(broadcast)]
+#[event(broadcast, at_dispatch)]
 pub struct MessageSent {
     pub organization_id: i64,
     pub thread_id: Uuid,
@@ -169,7 +173,7 @@ pub struct MessageSent {
 
 /// A message's body was changed. Hinted as `chat.message.edited`.
 #[derive(Clone, Debug, Event, Queueable)]
-#[event(broadcast)]
+#[event(broadcast, at_dispatch)]
 pub struct MessageEdited {
     pub organization_id: i64,
     pub thread_id: Uuid,
@@ -185,7 +189,7 @@ pub struct MessageEdited {
 /// A message was deleted: its body, files and reactions are gone, and its row stays as a
 /// tombstone. Hinted as `chat.message.deleted`.
 #[derive(Clone, Debug, Event, Queueable)]
-#[event(broadcast)]
+#[event(broadcast, at_dispatch)]
 pub struct MessageDeleted {
     pub organization_id: i64,
     pub thread_id: Uuid,
@@ -200,7 +204,7 @@ pub struct MessageDeleted {
 
 /// Someone reacted to a message. Hinted as `chat.reaction.added`, without the emoji.
 #[derive(Clone, Debug, Event, Queueable)]
-#[event(broadcast)]
+#[event(broadcast, at_dispatch)]
 pub struct ReactionAdded {
     pub organization_id: i64,
     pub thread_id: Uuid,
@@ -216,7 +220,7 @@ pub struct ReactionAdded {
 
 /// Someone took a reaction back. Hinted as `chat.reaction.removed`, without the emoji.
 #[derive(Clone, Debug, Event, Queueable)]
-#[event(broadcast)]
+#[event(broadcast, at_dispatch)]
 pub struct ReactionRemoved {
     pub organization_id: i64,
     pub thread_id: Uuid,
@@ -233,7 +237,7 @@ pub struct ReactionRemoved {
 /// Someone's read cursor moved forward. Hinted as `chat.thread.read` with the thread's `seq`,
 /// not who read it, so "seen" stays quiet.
 #[derive(Clone, Debug, Event, Queueable)]
-#[event(broadcast)]
+#[event(broadcast, at_dispatch)]
 pub struct ThreadRead {
     pub organization_id: i64,
     pub thread_id: Uuid,

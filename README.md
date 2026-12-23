@@ -8,16 +8,12 @@ Support desks, team chat, marketplaces and family apps all need the same convers
 
 ## Installation
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL. 0.1 stays on `laravel-rust` `=0.4.0` and laravel-organization 0.4 for now. `laravel new` scaffolds a `laravel-rust` 0.5 app now: pin it to 0.4.0, which laravel-organization 0.4 needs too (the 0.5 template builds on 0.4.0 unchanged):
-
-```toml
-laravel-rust = { version = "=0.4.0", features = ["database-postgres"] }
-```
+Requires Rust 1.99 or newer and `laravel-rust` 0.5.0, on SQLite, PostgreSQL or MySQL. For `laravel-rust` 0.4, use laravel-chat 0.1.x.
 
 ```toml
 [dependencies]
-laravel-chat = "0.1"
-# laravel-chat = { version = "0.1", features = ["organization"] }   # laravel-organization 0.4
+laravel-chat = "0.2"
+# laravel-chat = { version = "0.2", features = ["organization"] }   # laravel-organization 0.5
 ```
 
 Then register the provider and run `migrate`: see [Setup](#setup).
@@ -347,15 +343,16 @@ Each change dispatches an event with IDs alone, and a reaction's emoji, safe to 
 # mod example {
 use laravel::event::{Event, listener};
 use laravel_chat::Message;
-use laravel_chat::events::{InThreadOrganization, MessageSent};
+use laravel_chat::events::MessageSent;
+use laravel_organization::InOrganization;
 
 pub struct PushNewMessage;
 
 #[listener(queued)]
 impl PushNewMessage {
     // The `organization` feature's: the job runs in the thread's organization...
-    fn middleware(event: &MessageSent) -> InThreadOrganization {
-        InThreadOrganization(event.organization_id)
+    fn middleware(_: &MessageSent) -> InOrganization {
+        InOrganization
     }
 
     async fn handle(event: Event<MessageSent>) -> laravel::Result<()> {
@@ -367,20 +364,20 @@ impl PushNewMessage {
 # }
 ```
 
-They're in `laravel_chat::events`. Inside a transaction they wait for its commit, as the framework's events do.
+They're in `laravel_chat::events`, and each runs its listeners as it's dispatched (`#[event(at_dispatch)]`), inside the change's transaction: a queued listener's job is made then and pushed once the transaction commits, or dropped if it rolls back. A listener that isn't queued runs under the thread's lock, and its error undoes the change, so queue what's slow.
 
 - Without the `organization` feature, leave `middleware` out.
-- With it, use `InThreadOrganization`, not laravel-organization's `InOrganization`: an event dispatched inside `organization.execute(..)`, as a scheduled command's message is, reaches its queued listeners without the organization, as laravel-rust 0.4 runs after-commit work in a task of its own, outside `execute`. `InThreadOrganization` takes the organization from the event, wherever it was dispatched, and fails the job for good once the organization is trashed, deleted or suspended.
+- With it, laravel-organization's `InOrganization` runs the job in the thread's organization, as the job is made inside `organization.execute(..)`, wherever the event was dispatched: in a scheduled command's `execute`, or in another organization's `execute` inside an outer transaction.
 
 ## Organizations
 
 With the `organization` feature, each laravel-organization `Organization` has threads of its own, and bodies and files are sealed with its key.
 
 ```toml
-laravel-chat = { version = "0.1", features = ["organization"] }
+laravel-chat = { version = "0.2", features = ["organization"] }
 ```
 
-- **Chat runs in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization` (a chat event's queued listener with `InThreadOrganization`, as [Events](#events) shows), or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is written without one. Another organization's thread is `Error::ThreadNotFound`, and its IDs are `Error::IdTaken`, without saying whose.
+- **Chat runs in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization` (a chat event's queued listener too, as [Events](#events) shows), or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is written without one. Another organization's thread is `Error::ThreadNotFound`, and its IDs are `Error::IdTaken`, without saying whose.
 - **Sealed:** bodies and the names of threads and files with `laravel_organization::encrypter()`, and files with `storage().encrypted()`, under `organizations/{id}/chat/`. A purge destroys the key and deletes the rows and the files on the default disk, so what was sealed can't be read again; delete those on another `CHAT_DISK` in an `OrganizationPurged` listener. This is encryption at rest that the server can read, not end-to-end.
 - **Row-level security** on PostgreSQL: the tables are scoped, so turn it on for them in a migration of yours:
 

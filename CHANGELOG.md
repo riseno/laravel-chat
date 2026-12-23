@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.0
+
+Released on 2026-12-23, for `laravel-rust` 0.5.0 and laravel-organization 0.5.
+
+For `laravel-rust` 0.5.0. 0.1.x stays the line for `laravel-rust` 0.4.0. No migrations.
+
+- Requires `laravel-rust` 0.5.0 and, with the `organization` feature, laravel-organization 0.5.
+- Chat's events run their listeners as they're dispatched (`#[event(at_dispatch)]`), inside the change's transaction. A queued listener's job is made then, in the thread's organization, and pushed once the transaction commits, so laravel-organization's `InOrganization` runs it in the thread's organization wherever the event was dispatched: inside `organization.execute(..)`, and inside another organization's `execute` within an outer transaction, whose commit ran a held listener in the outer organization.
+- A listener that isn't queued now runs under the thread's lock, and its error undoes the change, where it came back as an `AfterCommitError` after the commit.
+- `events::InThreadOrganization` is gone: laravel-organization's `InOrganization` does its work now.
+
+### Upgrading
+
+Move the application to `laravel-rust` 0.5.0 and laravel-organization 0.5 with their upgrade notes, and set `laravel-chat = "0.2"`.
+
+- In a chat event's queued listener, replace `InThreadOrganization(event.organization_id)` with `laravel_organization::InOrganization`.
+- Queue a listener that's slow, or that calls another service, as one that isn't queued holds the thread's lock while it runs.
+- Writes after a dropped connection: laravel-rust 0.5 runs a write outside a transaction again when the connection drops. Chat's changes are in transactions, except `mark_read`'s, which only moves a cursor forward, so a repeat changes nothing; that read's `ThreadRead` may then not be dispatched.
+
 ## 0.1.0
 
 Released on 2026-12-23, for `laravel-rust` 0.4.0 and laravel-organization 0.4.

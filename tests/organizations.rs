@@ -12,10 +12,12 @@ use common::{User, application, base, cluster, cluster_with, error, organization
 use laravel::db;
 use laravel::event::{Event, listener};
 use laravel::storage;
-use laravel_chat::events::{InThreadOrganization, ThreadUpdated};
+use laravel_chat::events::ThreadUpdated;
 use laravel_chat::prelude::*;
 use laravel_chat::{MessageRow, ThreadRow};
-use laravel_organization::{Organization, OrganizationServiceProvider, without_organization_scope};
+use laravel_organization::{
+    InOrganization, Organization, OrganizationServiceProvider, without_organization_scope,
+};
 
 laravel::db::migrations!(fn rls_migrations = "tests/rls-migrations");
 
@@ -434,8 +436,8 @@ pub struct Renamed;
 
 #[listener(queued)]
 impl Renamed {
-    fn middleware(event: &ThreadUpdated) -> InThreadOrganization {
-        InThreadOrganization(event.organization_id)
+    fn middleware(_: &ThreadUpdated) -> InOrganization {
+        InOrganization
     }
 
     async fn handle(event: Event<ThreadUpdated>) -> laravel::Result<()> {
@@ -449,21 +451,36 @@ impl Renamed {
     }
 }
 
-/// An event dispatched inside `organization.execute(..)`, as a scheduled command's is, reaches a
-/// queued listener without the organization (laravel-rust runs after-commit work in a task of its
-/// own), so `InThreadOrganization` takes it from the event.
+/// A chat event's queued listener, discovered as an app's is, runs in its thread's organization
+/// with `InOrganization`: chat's events run their listeners as they're dispatched, inside
+/// `organization.execute(..)`, so the job is made there. Held until the commit, it would run in
+/// none, or in the outer organization when an outer transaction holds it, as Acme's holds
+/// Globex's here. On PostgreSQL, with row-level security.
 #[tokio::test]
 async fn a_queued_listener_runs_in_its_threads_organization_wherever_it_was_dispatched() {
     let cluster = cluster_with(1, |url, _| {
-        application(url)
-            .with_providers(|providers| {
-                providers.add(ChatServiceProvider::new());
-            })
-            .with_events(|events, _| {
-                events.discover(env!("CARGO_CRATE_NAME"));
-            })
+        let app = if postgres() {
+            base(url)
+                .with_migrations(rls_migrations())
+                .with_providers(|providers| {
+                    providers.add(OrganizationServiceProvider::<User>::new().row_level_security());
+                })
+        } else {
+            application(url)
+        };
+        app.with_providers(|providers| {
+            providers.add(ChatServiceProvider::new());
+        })
+        .with_events(|events, _| {
+            events.discover(env!("CARGO_CRATE_NAME"));
+        })
     })
     .await;
+    let acme = cluster.organization.clone();
+    let globex = cluster
+        .app()
+        .scope(async || organization("Globex").await)
+        .await;
 
     cluster
         .on(0, async || {
@@ -473,9 +490,29 @@ async fn a_queued_listener_runs_in_its_threads_organization_wherever_it_was_disp
         })
         .await
         .unwrap();
+    cluster
+        .app()
+        .scope(async || {
+            let sam = user("Sam").await;
+            let thread = globex
+                .execute(async || Thread::create().by(&sam).await)
+                .await?;
+            acme.make_current();
+            db::transaction(async |_| {
+                globex
+                    .execute(async || thread.clone().rename(&sam, "Globex's").await)
+                    .await
+            })
+            .await
+        })
+        .await
+        .unwrap();
 
     assert_eq!(
         *FOUND.lock().unwrap(),
-        [(Some(cluster.organization.id), Some("School run".to_owned()))]
+        [
+            (Some(acme.id), Some("School run".to_owned())),
+            (Some(globex.id), Some("Globex's".to_owned())),
+        ]
     );
 }

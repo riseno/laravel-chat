@@ -143,7 +143,7 @@ In `laravel_chat::events`; each derives `Event` and `Queueable` and carries `org
 | `ReactionRemoved` | `chat.reaction.removed`, without the emoji | the same |
 | `ThreadRead` | `chat.thread.read`, the thread's `seq`, not who | `participant_type`, `participant_id`, `read_seq` |
 
-With the `organization` feature, `events::InThreadOrganization(event.organization_id)` is a queued listener's `middleware`: the job runs in the event's organization, wherever the event was dispatched (inside `organization.execute(..)` too, where laravel-organization's `InOrganization` finds none), and fails for good once the organization is trashed, deleted or suspended.
+Each is `#[event(at_dispatch)]`: its listeners run as it's dispatched, inside the change's transaction, so a queued listener's job is made in the thread's organization, wherever the event was dispatched, and pushed once the transaction commits. With the `organization` feature, give a queued listener laravel-organization's `InOrganization` as its `middleware`. A listener that isn't queued runs under the thread's lock, and its error undoes the change.
 
 ## `Error`
 
@@ -180,4 +180,4 @@ With the `organization` feature, every call outside an organization fails with l
 
 | Feature | Adds |
 | --- | --- |
-| `organization` | laravel-organization 0.4: threads per organization, behind its guard and, with `rls::enable` on `TABLES`, its row-level security; bodies and names sealed with `encrypter()`, files with `storage().encrypted()`. Without it, bodies and names are sealed with `APP_KEY`, and files are stored as given |
+| `organization` | laravel-organization 0.5: threads per organization, behind its guard and, with `rls::enable` on `TABLES`, its row-level security; bodies and names sealed with `encrypter()`, files with `storage().encrypted()`. Without it, bodies and names are sealed with `APP_KEY`, and files are stored as given |
