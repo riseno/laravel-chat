@@ -35,7 +35,7 @@ pub enum Error {
     #[status(404)]
     MessageNotFound { message: Uuid },
 
-    /// Sending, reacting or reading needs a member of the thread.
+    /// Sending, editing, deleting, reacting or reading needs a member of the thread.
     #[error(
         "{participant} isn't a member of thread {thread}: add them with thread.add_member(..) first"
     )]
@@ -75,6 +75,13 @@ pub enum Error {
     #[error("A reaction is 1 to 64 bytes, such as \"👍\" or \"thumbsup\", not {length}")]
     #[status(422)]
     InvalidReaction { length: usize },
+
+    /// A member left as many different reactions on the message as one may.
+    #[error(
+        "A member leaves at most 20 different reactions on a message: take one back with message.unreact(..) first"
+    )]
+    #[status(422)]
+    TooManyReactions,
 
     /// A reply names a message that isn't in the thread.
     #[error("Message {message} isn't in this thread, so a message there can't reply to it")]

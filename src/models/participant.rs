@@ -6,7 +6,8 @@ use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use serde_json::Value;
 
-use crate::{Message, Thread};
+use crate::Message;
+use crate::models::thread::Threads;
 
 /// Who someone is in a thread: their model's morph name, such as `user`, and its key as text, so
 /// any key type fits.
@@ -47,7 +48,7 @@ impl Who {
 /// # async fn example(sam: User, alex: User) -> laravel::Result<()> {
 /// let thread = Thread::create().by(&sam).members([&alex]).await?;
 /// thread.send(&sam, "On my way").await?;
-/// let threads = alex.threads().await?;
+/// let inbox = alex.threads().limit(50).await?;
 /// # Ok(()) }
 /// ```
 ///
@@ -56,23 +57,25 @@ impl Who {
 ///
 /// Override [`can_edit_message`](Self::can_edit_message) and
 /// [`can_delete_message`](Self::can_delete_message) to let moderators edit or delete others'
-/// messages: by default only a message's author may.
+/// messages: by default only a message's author may. Either way, only a member of the thread
+/// edits or deletes in it.
 pub trait HasConversations: Model {
-    /// The threads it's a member of, the latest active first.
+    /// The threads it's a member of, the latest active first: await them, or narrow them, as
+    /// a route does to find the thread it was asked for.
     ///
     /// ```no_run
-    /// # async fn example(user: impl laravel_chat::HasConversations) -> laravel::Result<()> {
-    /// for thread in user.threads().await? {
+    /// # async fn example(user: impl laravel_chat::HasConversations, id: laravel::str::Uuid) -> laravel::Result<()> {
+    /// for thread in user.threads().limit(50).await? {
     ///     println!("{:?}: {} unread", thread.name, thread.unread_count(&user).await?);
     /// }
+    /// let thread = user.threads().find_or_fail(id).await?;    // a 404 unless it's a member
     /// # Ok(()) }
     /// ```
-    fn threads(&self) -> impl Future<Output = laravel::Result<Vec<Thread>>> + Send {
-        let who = Who::of(self);
-        async move { Thread::of(&who).await }
+    fn threads(&self) -> Threads {
+        Threads::of(Who::of(self))
     }
 
-    /// Whether it may edit `message`. By default, when it wrote it.
+    /// Whether it may edit `message`, a member of its thread. By default, when it wrote it.
     ///
     /// ```no_run
     /// use laravel::model::model;
@@ -98,7 +101,7 @@ pub trait HasConversations: Model {
         async move { Ok(own) }
     }
 
-    /// Whether it may delete `message`. By default, when it wrote it.
+    /// Whether it may delete `message`, a member of its thread. By default, when it wrote it.
     fn can_delete_message(
         &self,
         message: &Message,
@@ -187,15 +190,18 @@ pub(crate) async fn find<M: Model>(kind: &str, id: &str) -> laravel::Result<Opti
     if kind != M::META.morph {
         return Ok(None);
     }
-    // A number reads as JSON, and a UUID or a string as a JSON string...
-    let Ok(key) = serde_json::from_str::<M::Key>(id)
-        .or_else(|_| serde_json::from_value::<M::Key>(Value::String(id.to_owned())))
+    // A UUID or a string reads as it is, and a number as JSON...
+    let Ok(key) = serde_json::from_value::<M::Key>(Value::String(id.to_owned()))
+        .or_else(|_| serde_json::from_str::<M::Key>(id))
     else {
         return Ok(None);
     };
     // ponytail: the default connection's table, which is the model's unless it names another.
-    db::table(M::META.table)
+    let found = db::table(M::META.table)
         .filter(col(M::META.key.name()).eq(key))
         .first::<M>()
-        .await
+        .await?;
+    // ...and only the model whose key is `id` as written, whatever the database's collation
+    // matched.
+    Ok(found.filter(|model| Who::of(model).id == id))
 }

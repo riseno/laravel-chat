@@ -1,13 +1,21 @@
-use laravel::db::Transaction;
+use laravel::db::schema::Blueprint;
+use laravel::db::{Driver, Transaction};
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // `organization_id` is 0 outside an organization. A participant is any model: its morph name
-    // and its key as text, so i64, UUID and string keys all fit.
+    // and its key as text, so i64, UUID and string keys all fit. Names and bodies are sealed, so
+    // they're `text`.
+    let exact_collation = match tx.driver() {
+        Driver::MySql => Some("utf8mb4_0900_bin"),
+        Driver::MariaDb => Some("utf8mb4_nopad_bin"),
+        _ => None,
+    };
     tx.schema()
         .create("chat_threads", |table| {
+            exact(table, exact_collation);
             table.uuid("id").primary();
             table.big_integer("organization_id").default(0);
-            table.string("name").nullable();
+            table.text("name").nullable();
             table.json("meta");
             // The number of the thread's latest change: every send, edit, delete and reaction
             // takes the next one, under a lock on this row.
@@ -21,6 +29,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .await?;
     tx.schema()
         .create("chat_participants", |table| {
+            exact(table, exact_collation);
             table.id();
             table.big_integer("organization_id").default(0);
             table
@@ -44,6 +53,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .await?;
     tx.schema()
         .create("chat_messages", |table| {
+            exact(table, exact_collation);
             table.uuid("id").primary();
             table.big_integer("organization_id").default(0);
             table
@@ -68,6 +78,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .await?;
     tx.schema()
         .create("chat_reactions", |table| {
+            exact(table, exact_collation);
             table.id();
             table.big_integer("organization_id").default(0);
             table
@@ -85,13 +96,14 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         .await?;
     tx.schema()
         .create("chat_attachments", |table| {
+            exact(table, exact_collation);
             table.uuid("id").primary();
             table.big_integer("organization_id").default(0);
             table
                 .foreign_uuid("message_id")
                 .references("chat_messages")
                 .cascade_on_delete();
-            table.string("name");
+            table.text("name");
             table.string("content_type").length(100);
             table.big_integer("size");
             // `CHAT_DISK` when it was written, NULL for the default disk.
@@ -104,4 +116,15 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.index("message_id");
         })
         .await
+}
+
+/// Text compares as it's written, trailing spaces too: MySQL's default collation ignores case
+/// and accents, which would make the keys `Kim` and `kim`, or `jose` and `josé`, one member, and
+/// the reactions `ThumbsUp` and `thumbsup` one. Every table, as a foreign key's column has the
+/// collation of the one it references.
+fn exact(table: &mut Blueprint, collation: Option<&str>) {
+    if let Some(collation) = collation {
+        table.charset("utf8mb4");
+        table.collation(collation);
+    }
 }

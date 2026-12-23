@@ -1,4 +1,4 @@
-use laravel::http::UploadedFile;
+use laravel::http::{Download, UploadedFile};
 use laravel::model::model;
 use laravel::storage::Bytes;
 use laravel::str::Uuid;
@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use crate::integrations::organization;
 
 /// A file sent with a message, such as a photo or a voice note. Its bytes are on `CHAT_DISK`,
-/// sealed with the organization's key under the `organization` feature: read them with
-/// [`contents`](Self::contents).
+/// sealed with the organization's key under the `organization` feature: a route returns them
+/// with [`download`](Self::download), and [`contents`](Self::contents) reads them.
 ///
 /// ```no_run
 /// # async fn example(message: laravel_chat::Message) -> laravel::Result<()> {
@@ -30,7 +30,7 @@ pub struct Attachment {
     #[default]
     pub organization_id: i64,
     pub message_id: Uuid,
-    /// The name it was sent with, for showing; never a path.
+    /// The name it was sent with, for showing; never a path. Sealed as message bodies are.
     pub name: String,
     pub content_type: String,
     /// Its size in bytes, as sent.
@@ -71,7 +71,8 @@ impl Attachment {
     }
 
     /// An uploaded file to attach, with its name on the user's device and the type its bytes
-    /// show, `application/octet-stream` when they show none. Validate the upload first, as its
+    /// show, `application/octet-stream` when they show none: `text/html` for a page, which
+    /// [`download`](Attachment::download) never serves as one. Validate the upload first, as its
     /// size and type.
     ///
     /// ```no_run
@@ -90,6 +91,42 @@ impl Attachment {
             file.content_type().unwrap_or("application/octet-stream"),
             file.bytes().await?,
         ))
+    }
+
+    /// Its bytes, opened, as a download for a route of yours to return: under the name it was
+    /// sent with, as the type it was sent as only for an image, audio or a video, else as
+    /// `application/octet-stream`, and with `Content-Disposition: attachment` and
+    /// `X-Content-Type-Options: nosniff`, so a browser never runs an HTML or SVG file as one of
+    /// your pages. An `<img>` or `<audio>` still shows it.
+    ///
+    /// ```no_run
+    /// use laravel::http::Download;
+    /// use laravel::str::Uuid;
+    /// use laravel_chat::prelude::*;
+    ///
+    /// async fn show(user: impl HasConversations, thread: Uuid, message: Uuid, file: usize) -> laravel::Result<Download> {
+    ///     let thread = user.threads().find_or_fail(thread).await?;   // a 404 unless a member
+    ///     let message = thread.message(message).await?.ok_or_else(|| laravel::abort(404))?;
+    ///     message.attachments.get(file).ok_or_else(|| laravel::abort(404))?.download().await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`contents`](Self::contents)'.
+    pub async fn download(&self) -> laravel::Result<Download> {
+        let kind = self.content_type.to_ascii_lowercase();
+        let shown = ["image/", "audio/", "video/"]
+            .iter()
+            .any(|shown| kind.starts_with(shown))
+            && !kind.contains("xml");
+        Ok(Download::new(self.name.clone(), self.contents().await?)
+            .content_type(if shown {
+                self.content_type.as_str()
+            } else {
+                "application/octet-stream"
+            })
+            .with_header("x-content-type-options", "nosniff"))
     }
 
     /// Its bytes, opened.

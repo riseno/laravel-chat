@@ -165,20 +165,26 @@ async fn row_level_security_keeps_organizations_apart() {
                 Some(false),
                 "connect as a role row-level security holds"
             );
+            let _disk = storage::fake("local")?;
             let sam = user("Sam").await;
             let thread = Thread::create().by(&sam).await?;
-            let mut message = thread.send(&sam, "Acme only").await?;
+            let mut message = thread
+                .send(&sam, "Acme only")
+                .attach(Attachment::make("a.txt", "text/plain", b"acme".to_vec()))
+                .await?;
             message.react(&sam, "👍").await?;
             Ok(())
         })
         .await
         .unwrap();
 
+    // Every table's rows, as a raw query of each would read them...
     let counts = async || {
-        Ok::<_, laravel::Error>((
-            without_organization_scope(ThreadRow::query().count()).await?,
-            without_organization_scope(MessageRow::query().count()).await?,
-        ))
+        let mut counts = Vec::new();
+        for table in laravel_chat::TABLES {
+            counts.push(without_organization_scope(db::table(table).count()).await?);
+        }
+        Ok::<_, laravel::Error>(counts)
     };
     let acme = cluster.on(0, counts).await.unwrap();
     let theirs = cluster
@@ -187,10 +193,10 @@ async fn row_level_security_keeps_organizations_apart() {
         .await
         .unwrap();
 
-    assert_eq!(acme, (1, 1));
+    assert_eq!(acme, [1, 1, 1, 1, 1]);
     assert_eq!(
         theirs,
-        (0, 0),
+        [0, 0, 0, 0, 0],
         "the guard is off, and the policy still hides Acme's rows"
     );
 }
@@ -203,7 +209,11 @@ async fn an_export_opens_the_bodies_and_a_purge_leaves_nothing() {
         .on(0, async || {
             let _disk = storage::fake("local")?;
             let (sam, alex) = (user("Sam").await, user("Alex").await);
-            let thread = Thread::create().by(&sam).members([&alex]).await?;
+            let thread = Thread::create()
+                .name("School run")
+                .by(&sam)
+                .members([&alex])
+                .await?;
             let mut message = thread
                 .send(&sam, "Bring the permission slip")
                 .attach(Attachment::make(
@@ -217,9 +227,20 @@ async fn an_export_opens_the_bodies_and_a_purge_leaves_nothing() {
             let export = acme
                 .export()
                 .decrypting(MessageRow::body)
-                .await?
-                .to_string();
-            assert!(export.contains("Bring the permission slip"), "{export}");
+                .decrypting(ThreadRow::name)
+                .decrypting(Attachment::name)
+                .await?;
+            for (table, rows) in laravel_chat::TABLES.into_iter().zip([1, 2, 1, 1, 1]) {
+                assert_eq!(
+                    export[table].as_array().map(Vec::len),
+                    Some(rows),
+                    "{table}"
+                );
+            }
+            let export = export.to_string();
+            for opened in ["Bring the permission slip", "School run", "slip.pdf"] {
+                assert!(export.contains(opened), "{opened} in {export}");
+            }
 
             acme.clone().purge().await?;
 
@@ -237,6 +258,160 @@ async fn an_export_opens_the_bodies_and_a_purge_leaves_nothing() {
                     .missing(&acme.storage().path(&message.attachments[0].path))
                     .await?
             );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// With another organization's thread and message in hand, every call finds nothing and changes
+/// nothing.
+#[tokio::test]
+async fn another_organizations_thread_and_messages_are_out_of_reach() {
+    let cluster = cluster(1).await;
+    let acme = cluster.organization.clone();
+    cluster
+        .app()
+        .scope(async || {
+            let _disk = storage::fake("local")?;
+            let globex = organization("Globex").await;
+            let sam = user("Sam").await;
+            let (thread, mut message) = acme
+                .execute(async || {
+                    let thread = Thread::create().by(&sam).await?;
+                    let message = thread
+                        .send(&sam, "Acme only")
+                        .attach(Attachment::make("a.txt", "text/plain", b"acme".to_vec()))
+                        .await?;
+                    Ok::<_, laravel::Error>((thread, message))
+                })
+                .await?;
+
+            globex
+                .execute(async || {
+                    let missing = Error::ThreadNotFound { thread: thread.id };
+                    assert_eq!(error(thread.send(&sam, "In Globex").await), missing);
+                    assert_eq!(error(thread.add_member(&sam).await), missing);
+                    assert_eq!(error(thread.mark_read(&sam, 1).await), missing);
+                    assert_eq!(error(message.react(&sam, "👍").await), missing);
+                    assert_eq!(error(message.edit(&sam, "Rewritten").await), missing);
+                    assert_eq!(error(message.delete(&sam).await), missing);
+                    assert_eq!(error(thread.remove_member(&sam).await), missing);
+                    assert!(Thread::find(thread.id).await?.is_none());
+                    assert!(Message::find(message.id).await?.is_none());
+                    assert!(thread.message(message.id).await?.is_none());
+                    assert!(thread.messages().get().await?.is_empty());
+                    assert!(thread.members().await?.is_empty());
+                    assert!(!thread.has_member(&sam).await?);
+                    assert_eq!(thread.unread_count(&sam).await?, 0);
+                    assert!(sam.threads().await?.is_empty());
+                    assert!(message.attachments[0].contents().await.is_err());
+                    Ok::<_, laravel::Error>(())
+                })
+                .await?;
+
+            acme.execute(async || {
+                let kept = Message::find(message.id).await?.expect("Acme's message");
+                assert_eq!(kept.body.as_deref(), Some("Acme only"));
+                assert_eq!(&kept.attachments[0].contents().await?[..], b"acme");
+                assert!(thread.has_member(&sam).await?);
+                Ok(())
+            })
+            .await
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn outside_an_organization_every_call_fails_closed() {
+    let cluster = cluster(1).await;
+    let (thread, message, sam) = cluster
+        .on(0, async || {
+            let sam = user("Sam").await;
+            let thread = Thread::create().by(&sam).await?;
+            let message = thread.send(&sam, "In Acme").await?;
+            Ok((thread, message, sam))
+        })
+        .await
+        .unwrap();
+
+    cluster
+        .app()
+        .scope(async || {
+            let mut message = message.clone();
+            let refusals = [
+                Thread::find(thread.id).await.map(drop),
+                thread.send(&sam, "Outside").await.map(drop),
+                thread.messages().get().await.map(drop),
+                thread.message(message.id).await.map(drop),
+                thread.members().await.map(drop),
+                thread.has_member(&sam).await.map(drop),
+                thread.add_member(&sam).await,
+                thread.remove_member(&sam).await,
+                thread.mark_read(&sam, 1).await,
+                thread.unread_count(&sam).await.map(drop),
+                sam.threads().await.map(drop),
+                Message::find(message.id).await.map(drop),
+                message.seen().await.map(drop),
+                message.seen_by().await.map(drop),
+                message.react(&sam, "👍").await,
+                message.edit(&sam, "Outside").await,
+                message.delete(&sam).await,
+            ];
+            for (i, refused) in refusals.into_iter().enumerate() {
+                let refused = refused.expect_err("fails closed");
+                assert!(
+                    refused.to_string().contains("No organization is current"),
+                    "call {i}: {refused}"
+                );
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn another_organizations_message_id_is_taken_and_left_alone() {
+    let cluster = cluster(1).await;
+    let id = laravel::str::uuid7();
+    let sam = cluster
+        .on(0, async || {
+            let sam = user("Sam").await;
+            Thread::create()
+                .by(&sam)
+                .await?
+                .send(&sam, "Acme's")
+                .id(id)
+                .await?;
+            Ok(sam)
+        })
+        .await
+        .unwrap();
+    let globex = cluster
+        .app()
+        .scope(async || organization("Globex").await)
+        .await;
+
+    cluster
+        .app()
+        .scope(async || {
+            globex
+                .execute(async || {
+                    let thread = Thread::create().by(&sam).await?;
+                    assert_eq!(
+                        error(thread.send(&sam, "Globex's").id(id).await),
+                        Error::IdTaken { id }
+                    );
+                    Ok(())
+                })
+                .await
+        })
+        .await
+        .unwrap();
+    cluster
+        .on(0, async || {
+            let kept = Message::find(id).await?.expect("Acme's message");
+            assert_eq!(kept.body.as_deref(), Some("Acme's"));
             Ok(())
         })
         .await

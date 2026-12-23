@@ -3,13 +3,14 @@ use std::pin::Pin;
 
 use laravel::db;
 use laravel::model::{Model, create, update};
+use laravel::pagination::Paginator;
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::events::{Hint, MemberAdded, MemberRemoved, ThreadCreated, ThreadRead};
-use crate::integrations::organization::organization;
+use crate::integrations::organization::{Sealer, organization};
 use crate::models::participant::Who;
 use crate::{
     Error, HasConversations, Message, MessageRow, Messages, Participant, PendingMessage, ThreadRow,
@@ -54,12 +55,17 @@ pub struct Thread {
     pub updated_at: Timestamp,
 }
 
-impl From<ThreadRow> for Thread {
-    fn from(row: ThreadRow) -> Self {
-        Self {
+impl Thread {
+    /// The thread of `row`, its name opened.
+    fn opened(row: ThreadRow, sealer: &Sealer) -> laravel::Result<Self> {
+        Ok(Self {
             id: row.id,
             organization_id: row.organization_id,
-            name: row.name,
+            name: row
+                .name
+                .as_deref()
+                .map(|name| sealer.open(name))
+                .transpose()?,
             meta: row.meta,
             seq: row.seq,
             created_by_type: row.created_by_type,
@@ -67,11 +73,9 @@ impl From<ThreadRow> for Thread {
             active_at: row.active_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
-        }
+        })
     }
-}
 
-impl Thread {
     /// Start making a thread: give it members, and await it.
     ///
     /// ```no_run
@@ -90,7 +94,9 @@ impl Thread {
         }
     }
 
-    /// The thread with the ID `id` in the current organization.
+    /// The thread with the ID `id` in the current organization, whoever asks: for jobs and admin
+    /// screens. A route finds it through its user, with
+    /// [`user.threads().find_or_fail(id)`](Threads::find_or_fail).
     ///
     /// ```no_run
     /// # async fn example(id: laravel::str::Uuid) -> laravel::Result<()> {
@@ -103,14 +109,14 @@ impl Thread {
     /// When the database can't be read, and with the `organization` feature, when no
     /// organization is current.
     pub async fn find(id: Uuid) -> laravel::Result<Option<Self>> {
-        Ok(ThreadRow::in_organization()?
+        let rows = ThreadRow::in_organization()?
             .filter(ThreadRow::id.eq(id))
-            .first()
-            .await?
-            .map(Self::from))
+            .get()
+            .await?;
+        Ok(open(rows).await?.pop())
     }
 
-    /// The thread with the ID `id`, or [`Error::ThreadNotFound`], a `404`.
+    /// The thread with the ID `id`, whoever asks, or [`Error::ThreadNotFound`], a `404`.
     ///
     /// ```no_run
     /// # async fn example(id: laravel::str::Uuid) -> laravel::Result<()> {
@@ -393,26 +399,132 @@ impl Thread {
             .count()
             .await
     }
+}
 
-    /// The threads `who` is a member of, the latest active first.
-    pub(crate) async fn of(who: &Who) -> laravel::Result<Vec<Self>> {
-        // ponytail: every thread at once; page them when an app's members have hundreds.
+/// A participant's threads, which [`HasConversations::threads`] returns: the latest active
+/// first, those it has left or was taken out of left out. Await it for all of them, or narrow
+/// it; a route starts from [`find_or_fail`](Self::find_or_fail).
+///
+/// ```no_run
+/// # async fn example(alex: impl laravel_chat::HasConversations, id: laravel::str::Uuid) -> laravel::Result<()> {
+/// let inbox = alex.threads().limit(50).await?;
+/// let thread = alex.threads().find_or_fail(id).await?;   // a 404 unless Alex is a member
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Debug)]
+#[must_use = "threads are read when they're awaited"]
+pub struct Threads {
+    who: Who,
+    limit: Option<u64>,
+}
+
+impl Threads {
+    pub(crate) fn of(who: Who) -> Self {
+        Self { who, limit: None }
+    }
+
+    /// At most `count` of them.
+    ///
+    /// ```no_run
+    /// # async fn example(alex: impl laravel_chat::HasConversations) -> laravel::Result<()> {
+    /// let inbox = alex.threads().limit(50).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn limit(mut self, count: u64) -> Self {
+        self.limit = Some(count);
+        self
+    }
+
+    /// The thread `id`, while the participant is a member of it.
+    ///
+    /// ```no_run
+    /// # async fn example(alex: impl laravel_chat::HasConversations, id: laravel::str::Uuid) -> laravel::Result<()> {
+    /// let thread = alex.threads().find(id).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get)'s.
+    pub async fn find(self, id: Uuid) -> laravel::Result<Option<Thread>> {
+        let rows = self.query()?.filter(ThreadRow::id.eq(id)).get().await?;
+        Ok(open(rows).await?.pop())
+    }
+
+    /// The thread `id`, or [`Error::ThreadNotFound`], a `404`, unless the participant is a
+    /// member of it now: where a route starts, so someone outside the thread, or taken out of it,
+    /// reads nothing of it.
+    ///
+    /// ```no_run
+    /// # use laravel_chat::prelude::*;
+    /// # async fn example(alex: impl HasConversations, id: laravel::str::Uuid, seq: i64) -> laravel::Result<()> {
+    /// let thread = alex.threads().find_or_fail(id).await?;
+    /// let changed = thread.messages().since(seq).limit(100).get().await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ThreadNotFound`], and [`get`](Self::get)'s.
+    pub async fn find_or_fail(self, id: Uuid) -> laravel::Result<Thread> {
+        self.find(id)
+            .await?
+            .ok_or_else(|| Error::ThreadNotFound { thread: id }.into())
+    }
+
+    /// A page of `per_page` threads, from the request's `page` parameter.
+    ///
+    /// ```no_run
+    /// # async fn example(alex: impl laravel_chat::HasConversations) -> laravel::Result<()> {
+    /// let page = alex.threads().paginate(25).await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`get`](Self::get)'s.
+    pub async fn paginate(self, per_page: u64) -> laravel::Result<Paginator<Thread>> {
+        let page = self.query()?.paginate(per_page).await?;
+        let (total, current) = (page.total(), page.current_page());
+        let threads = open(page.into_items()).await?;
+        Ok(Paginator::new(threads, total, per_page, current))
+    }
+
+    /// The threads.
+    ///
+    /// # Errors
+    ///
+    /// When the database can't be read, and with the `organization` feature, when no
+    /// organization is current.
+    pub async fn get(self) -> laravel::Result<Vec<Thread>> {
+        let mut query = self.query()?;
+        if let Some(limit) = self.limit {
+            query = query.limit(limit);
+        }
+        open(query.get().await?).await
+    }
+
+    fn query(&self) -> laravel::Result<db::Builder<ThreadRow>> {
         let threads = Participant::in_organization()?
             .filter(
-                Participant::participant_type.eq(who.kind.as_str())
-                    & Participant::participant_id.eq(who.id.as_str())
+                Participant::participant_type.eq(self.who.kind.as_str())
+                    & Participant::participant_id.eq(self.who.id.as_str())
                     & Participant::left_at.is_null(),
             )
             .select_column(Participant::thread_id);
         Ok(ThreadRow::in_organization()?
             .filter(ThreadRow::id.is_in(threads))
             .order_by(ThreadRow::active_at.desc())
-            .order_by(ThreadRow::id.desc())
-            .get()
-            .await?
-            .into_iter()
-            .map(Self::from)
-            .collect())
+            .order_by(ThreadRow::id.desc()))
+    }
+}
+
+impl IntoFuture for Threads {
+    type Output = laravel::Result<Vec<Thread>>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.get())
     }
 }
 
@@ -429,7 +541,8 @@ pub struct PendingThread {
 
 impl PendingThread {
     /// Make it with the ID a client made, so a retry gets the same thread instead of a second
-    /// one. Without it, the thread gets a new UUIDv7.
+    /// one. Without it, the thread gets a new UUIDv7. Name its creator with [`by`](Self::by):
+    /// without one, the ID returns whichever thread was made with it and no creator.
     ///
     /// ```
     /// # let client_id = laravel::str::uuid7();
@@ -440,7 +553,7 @@ impl PendingThread {
         self
     }
 
-    /// Its name, such as `Parents`.
+    /// Its name, such as `Parents`, sealed as message bodies are.
     ///
     /// ```
     /// let thread = laravel_chat::Thread::create().name("Parents");
@@ -506,6 +619,12 @@ impl PendingThread {
         if let Some(thread) = self.made_already(id).await? {
             return Ok(thread);
         }
+        let sealer = Sealer::current().await?;
+        let name = self
+            .name
+            .as_deref()
+            .map(|name| sealer.seal(name))
+            .transpose()?;
         let mut members: Vec<&Who> = self.by.iter().chain(&self.members).collect();
         let mut seen = std::collections::HashSet::new();
         members.retain(|who| seen.insert(*who));
@@ -514,7 +633,7 @@ impl PendingThread {
             let now: Timestamp = laravel::now().into();
             let row = create!(ThreadRow {
                 id,
-                name: self.name.clone(),
+                name: name.clone(),
                 meta: self.meta.clone(),
                 created_by_type: self.by.as_ref().map(|by| by.kind.clone()),
                 created_by_id: self.by.as_ref().map(|by| by.id.clone()),
@@ -540,7 +659,7 @@ impl PendingThread {
             }
             .dispatch()
             .await?;
-            Ok(Thread::from(row))
+            Thread::opened(row, &sealer)
         })
         .await;
         match made {
@@ -556,18 +675,14 @@ impl PendingThread {
 
     /// The thread `id`, when this create made it before: a retry. Another's is refused.
     async fn made_already(&self, id: Uuid) -> laravel::Result<Option<Thread>> {
-        let Some(row) = ThreadRow::in_organization()?
-            .filter(ThreadRow::id.eq(id))
-            .first()
-            .await?
-        else {
+        let Some(thread) = Thread::find(id).await? else {
             return Ok(None);
         };
         let by = self.by.as_ref();
-        if row.created_by_type.as_deref() == by.map(|by| by.kind.as_str())
-            && row.created_by_id.as_deref() == by.map(|by| by.id.as_str())
+        if thread.created_by_type.as_deref() == by.map(|by| by.kind.as_str())
+            && thread.created_by_id.as_deref() == by.map(|by| by.id.as_str())
         {
-            Ok(Some(row.into()))
+            Ok(Some(thread))
         } else {
             Err(Error::IdTaken { id }.into())
         }
@@ -623,6 +738,31 @@ pub(crate) async fn members_of(thread: Uuid) -> laravel::Result<Vec<Participant>
 /// `who`'s membership of the thread, while it's a member.
 pub(crate) async fn member_of(thread: Uuid, who: &Who) -> laravel::Result<Option<Participant>> {
     member_query(thread, who)?.first().await
+}
+
+/// `who`'s membership of the thread, or why it has none: [`Error::ThreadNotFound`] or
+/// [`Error::NotAMember`].
+pub(crate) async fn membership(thread: Uuid, who: &Who) -> laravel::Result<Participant> {
+    if let Some(member) = member_of(thread, who).await? {
+        return Ok(member);
+    }
+    let here = ThreadRow::in_organization()?
+        .filter(ThreadRow::id.eq(thread))
+        .exists()
+        .await?;
+    Err(if here {
+        not_a_member(thread, who)
+    } else {
+        Error::ThreadNotFound { thread }.into()
+    })
+}
+
+/// The threads of `rows`, their names opened.
+async fn open(rows: Vec<ThreadRow>) -> laravel::Result<Vec<Thread>> {
+    let sealer = Sealer::current().await?;
+    rows.into_iter()
+        .map(|row| Thread::opened(row, &sealer))
+        .collect()
 }
 
 /// `who`'s row of the thread, current or past.

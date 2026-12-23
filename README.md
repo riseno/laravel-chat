@@ -23,7 +23,7 @@ Then register the provider and run `migrate`: see [Setup](#setup).
 ```rust,no_run
 # use laravel_chat::prelude::*;
 # #[laravel::model::model] pub struct User { pub id: u64 }
-# async fn example(providers: &mut laravel::foundation::Providers, sam: User, alex: User, rose: User, photo: Vec<u8>, client_id: laravel::str::Uuid) -> laravel::Result<()> {
+# async fn example(providers: &mut laravel::foundation::Providers, sam: User, alex: User, rose: User, photo: Vec<u8>, client_id: laravel::str::Uuid, id: laravel::str::Uuid) -> laravel::Result<()> {
 // Setup: src/app.rs and src/models/user.rs
 providers.add(ChatServiceProvider::new().broadcast());       // hints on private-user.{id}
 impl HasConversations for User {}                            // any key: i64, u64, Uuid, String
@@ -31,12 +31,13 @@ impl HasConversations for User {}                            // any key: i64, u6
 // Threads with their own members
 let thread = Thread::create().name("Parents").by(&sam).members([&alex]).await?;
 thread.add_member(&rose).await?;
-let threads = alex.threads().await?;                         // the latest active first
+let inbox = alex.threads().limit(50).await?;                 // the latest active first
+let thread = alex.threads().find_or_fail(id).await?;         // a route's start: a 404 for others
 
 // Messages: the client's ID makes a retry send it once
 let mut message = thread.send(&sam, "Pick-up at 3?").id(client_id).await?;
 thread.send(&alex, "Yes").reply_to(&message).attach(Attachment::make("map.jpg", "image/jpeg", photo)).await?;
-message.edit(&sam, "Pick-up at 3:30?").await?;               // the author's own, by default
+message.edit(&sam, "Pick-up at 3:30?").await?;               // a member's own, by default
 message.react(&alex, "👍").await?;
 message.delete(&sam).await?;                                 // a tombstone stays
 
@@ -55,7 +56,7 @@ let seen = newest[0].seen().await?;                          // everyone else re
 
 - **Start:** [Setup](#setup) · [Threads and members](#threads-and-members) · [Sending](#sending) · [Files](#files)
 - **Changing messages:** [Editing and deleting](#editing-and-deleting) · [Reactions](#reactions)
-- **Reading:** [History and catching up](#history-and-catching-up) · [Read cursors and seen](#read-cursors-and-seen)
+- **Reading:** [History and catching up](#history-and-catching-up) · [Reading in a route](#reading-in-a-route) · [Read cursors and seen](#read-cursors-and-seen)
 - **Live:** [Hints over Reverb](#hints-over-reverb) · [Events](#events)
 - **Reference:** [Organizations](#organizations) · [Many servers](#many-servers) · [Testing](#testing) · [Limits](#limits)
 
@@ -83,7 +84,7 @@ laravel migrate
 
 - The provider adds the `chat_threads`, `chat_participants`, `chat_messages`, `chat_reactions` and `chat_attachments` tables, in migrations named `0001_01_05_*`, so they run before the application's own.
 - Any `#[model]` can take part, with any key: users, support agents with UUID keys, customers keyed by email, bots. A thread knows each by its model's morph name and its key as text, so user 42 is `user` `42` in the rows and in JSON.
-- The package has no routes: an application writes its own, and authorizes them (who may open a thread, who may add members).
+- The package has no routes: an application writes its own, and authorizes them (who may open a thread, who may add members). A route that reads a thread starts from its user, `user.threads().find_or_fail(id)`, so anyone else gets a `404`: see [Reading in a route](#reading-in-a-route).
 - `use laravel_chat::prelude::*;` brings the types into scope. `CHAT_DISK` names the disk files go to; it's the default disk without it.
 
 ## Threads and members
@@ -105,13 +106,15 @@ thread.add_member(&rose).await?;                // or brings her back
 thread.remove_member(&rose).await?;             // her messages stay
 let members = thread.members().await?;          // Vec<Participant>, in the order they joined
 let yes = thread.has_member(&alex).await?;
-let found = Thread::find(id).await?;            // or Thread::find_or_fail(id), a 404
+let found = alex.threads().find_or_fail(id).await?;   // Alex's, or a 404
 # Ok(()) }
 ```
 
-- `user.threads()` lists a participant's threads, the latest active first (by its last message, or when it was made).
-- The same `.id(..)` from the same creator returns the thread made first, from any server; from anyone else it's `Error::IdTaken`, a `409`.
-- `meta` is the application's own JSON, such as what a support thread is about. It isn't sealed.
+- `user.threads()` lists a participant's threads, the latest active first (by its last message, or when it was made): await it, or narrow it with `.limit(50)`, `.paginate(25)`, `.find(id)` and `.find_or_fail(id)`. Threads it left, or was taken out of, aren't among them.
+- `Thread::find(id)` and `Thread::find_or_fail(id)` find a thread whoever asks, for jobs and admin screens; a route finds it through its user.
+- The same `.id(..)` from the same creator returns the thread made first, from any server; from anyone else it's `Error::IdTaken`, a `409`. Name the creator with `.by(..)` whenever a client sends the ID: without a creator, the ID returns whichever thread was made with it and none.
+- The name is sealed, as bodies are. `meta` is the application's own JSON, such as what a support thread is about, stored as given so a report can query it: keep private text out of it.
+- Members can be any models, and the package doesn't check them against anything: a route that adds one checks that the user may add them, and with the `organization` feature, that they belong to the organization.
 
 ## Sending
 
@@ -126,7 +129,7 @@ let answer = thread.send(&alex, "Yes").reply_to(&question).await?;
 ```
 
 - **Retries are safe.** A phone makes a UUID for each message and sends it with `.id(..)`: the same ID from the same author in the same thread returns the message sent first, on any server, with no second `seq` or event. The same ID from someone else, or in another thread, is `Error::IdTaken`. Without `.id(..)`, a message gets a new UUIDv7.
-- **Members only:** a sender who isn't a member gets `Error::NotAMember`, a `403`. A message needs a body or a file, else `Error::EmptyMessage`, a `422`.
+- **Members only:** a sender who isn't a member now, or never was, gets `Error::NotAMember`, a `403`, before any file is written or any retry read back. A message needs a body or a file, else `Error::EmptyMessage`, a `422`.
 - **Replies** name a message of the same thread, by `&message` or its ID; another thread's is `Error::ReplyElsewhere`.
 - Sending moves the author's read cursor to their message, and makes the thread the latest active.
 
@@ -142,18 +145,17 @@ let message = thread
     .attach(Attachment::make("photo.jpg", "image/jpeg", photo))
     .attach(Attachment::upload(&voice).await?.meta(serde_json::json!({ "duration_ms": 4200 })))
     .await?;
-
-let bytes = message.attachments[0].contents().await?;   // opened, for your own download route
+let photo = message.attachments[0].download().await?;   // for a route to return
 # Ok(()) }
 ```
 
-- `Attachment::upload` takes the name the device sent and the type the bytes show. Validate uploads first (size, type, voice-note length): the package stores what it's given.
-- Files keep the order they were attached in. Their paths are `chat/{thread}/{uuid}`, never the sent name.
-- Serve them through a route of yours that checks membership, as with any private file; with the `organization` feature they're sealed, so the disk can't serve them itself.
+- `Attachment::upload` takes the name the device sent and the type the bytes show, which is `text/html` for a page. Validate uploads first (size, type, voice-note length): the package stores what it's given.
+- Files keep the order they were attached in. Their paths are `chat/{thread}/{uuid}`, never the sent name, and their names are sealed, as bodies are; their types, sizes and `meta` are stored as given.
+- Serve them with `attachment.download()`, from a route that found the thread through its user, as [Reading in a route](#reading-in-a-route) shows: it sends the file as a download, as its type only for an image, audio or a video, with `X-Content-Type-Options: nosniff`, so a page or an SVG someone sent never runs as one of yours; an `<img>` or `<audio>` still shows it. `attachment.contents()` reads the bytes, opened.
 
 ## Editing and deleting
 
-By default only a message's author may edit or delete it; an application lets others through its model.
+Only a member of the thread edits or deletes in it, and by default only a message's author may; an application lets other members through its model.
 
 ```rust,no_run
 # use laravel_chat::prelude::*;
@@ -174,7 +176,7 @@ impl HasConversations for Agent {
 }
 ```
 
-- Someone else's edit or delete is `Error::NotAllowed`, a `403`. `can_edit_message` is the other hook.
+- Someone who isn't a member now, the author too once they're taken out, gets `Error::NotAMember`, a `403`, before the hooks run: a moderator moderates the threads they're in. A member the hook refuses gets `Error::NotAllowed`, a `403`. `can_edit_message` is the other hook.
 - A delete removes the body, the files and the reactions, and keeps the row as a tombstone, so replies to it, and clients catching up, still know it. Deleting twice does nothing; editing or reacting to a deleted message is `Error::MessageDeleted`, a `409`.
 
 ## Reactions
@@ -190,7 +192,7 @@ let mine = message.reactions.iter().any(|reaction| reaction.is_by(&alex));
 # Ok(()) }
 ```
 
-A reaction is 1 to 64 bytes, an emoji or a short name such as `thumbsup`, from a member.
+A reaction is 1 to 64 bytes, an emoji or a short name such as `thumbsup`, from a member, compared as written. A member leaves at most 20 different reactions on a message, else `Error::TooManyReactions`, a `422`, as every read of the message brings them. Reactions are stored as given and the events carry them: escape them when you show them, as any text.
 
 ## History and catching up
 
@@ -206,7 +208,27 @@ let page = thread.messages().latest().paginate(25).await?;                 // ?p
 ```
 
 - A client keeps the largest `changed_seq` it has seen (or the thread's `seq`) and asks for `since(it)` when it comes back or gets a hint: it gets each changed message once, in the order they changed, tombstones included, so it misses nothing.
-- Messages come with their `attachments` and `reactions`, bodies opened. `thread.message(id)`, `thread.last_message()` and `Message::find(id)` read one.
+- Messages come with their `attachments` and `reactions`, bodies opened. `thread.message(id)` and `thread.last_message()` read one; `Message::find(id)`, like `Thread::find`, reads one whoever asks.
+
+### Reading in a route
+
+Every read starts from the user, so someone who isn't a member, or was taken out, reads nothing: not the thread, its messages, its members or its files.
+
+```rust,no_run
+# use laravel::http::Download;
+# use laravel::str::Uuid;
+# use laravel_chat::prelude::*;
+async fn changes(user: impl HasConversations, thread: Uuid, since: i64) -> laravel::Result<Vec<Message>> {
+    let thread = user.threads().find_or_fail(thread).await?;    // a 404 for anyone else
+    thread.messages().since(since).limit(100).get().await
+}
+
+async fn file(user: impl HasConversations, thread: Uuid, message: Uuid, file: usize) -> laravel::Result<Download> {
+    let thread = user.threads().find_or_fail(thread).await?;
+    let message = thread.message(message).await?.ok_or_else(|| laravel::abort(404))?;
+    message.attachments.get(file).ok_or_else(|| laravel::abort(404))?.download().await
+}
+```
 
 ## Read cursors and seen
 
@@ -255,11 +277,11 @@ async fn own(Params(id): Params<u64>, user: Authenticated<User>) -> bool {
 - The hint goes to the thread's members when it's written, so taking someone out of a thread stops their hints at once; `chat.member.removed` reaches them too. `chat.thread.read` carries the thread's `seq`, not who read it.
 - Hints are nudges: one can be lost, as a socket drops or a publish fails, so a client always catches up with `since(..)`.
 - Broadcasts go through the queue, after the transaction commits, as the framework delivers them; set `BROADCAST_QUEUE_CONNECTION` to a Redis queue for hints without the database queue's poll.
-- A key that can't be part of a channel name (ASCII letters, digits and `_-=@,.;`), as an email with a `+`, fails the write, saying so: name such channels with `broadcast_to`.
+- A key that can't be part of a channel name (ASCII letters, digits and `_-=@,.;`), as an email with a `+`, fails the write that would add it, saying so, so it never joins a thread: name such channels with `broadcast_to`. A channel route's `{id}` is one segment between dots, so a key with a dot, as most emails, needs `broadcast_to` too, with a name no two keys share, such as `format!("customer.{}", member.participant_id.replace('=', "=3D").replace('.', "=2E"))`; the channel route encodes the user's key the same way to compare it.
 
 ## Events
 
-Each change dispatches an event with IDs alone, safe to queue, for pushes, search indexing or audit:
+Each change dispatches an event with IDs alone, and a reaction's emoji, safe to queue, for pushes, search indexing or audit:
 
 | Event | When | Fields besides `organization_id` and `thread_id` |
 | --- | --- | --- |
@@ -292,7 +314,7 @@ laravel-chat = { version = "0.1", features = ["organization"] }
 ```
 
 - **Chat runs in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization`, or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is written without one. Another organization's thread is `Error::ThreadNotFound`, and its IDs are `Error::IdTaken`, without saying whose.
-- **Sealed:** bodies with `laravel_organization::encrypter()` and files with `storage().encrypted()`, under `organizations/{id}/chat/`. A purge destroys the key and deletes the rows and the files on the default disk, so what was sealed can't be read again; delete those on another `CHAT_DISK` in an `OrganizationPurged` listener. This is encryption at rest that the server can read, not end-to-end.
+- **Sealed:** bodies and the names of threads and files with `laravel_organization::encrypter()`, and files with `storage().encrypted()`, under `organizations/{id}/chat/`. A purge destroys the key and deletes the rows and the files on the default disk, so what was sealed can't be read again; delete those on another `CHAT_DISK` in an `OrganizationPurged` listener. This is encryption at rest that the server can read, not end-to-end.
 - **Row-level security** on PostgreSQL: the tables are scoped, so turn it on for them in a migration of yours:
 
 ```rust,no_run
@@ -306,12 +328,12 @@ pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<(
 }
 ```
 
-- **Exports** open the bodies with `.decrypting(MessageRow::body)`: `acme.export().decrypting(laravel_chat::MessageRow::body).with_files().await?`.
-- Thread names, `meta` and attachment `meta` are stored as given: keep private text in message bodies.
+- **Exports** open what's sealed with `.decrypting(..)`: `acme.export().decrypting(MessageRow::body).decrypting(ThreadRow::name).decrypting(Attachment::name).with_files().await?`. A file is `files/chat/{thread}/{attachment id}` in the zip, when it's on the default disk.
+- Thread and attachment `meta`, file types and sizes, reactions, and who wrote what when are stored as given.
 
 ## Many servers
 
-Every change to a thread locks its row, so its changes are numbered one at a time whichever server makes them, and a retry that waited behind its first try finds the message there. On PostgreSQL and MySQL that's `SELECT .. FOR UPDATE`; SQLite takes its write lock when the transaction begins. Deadlock victims are retried up to five times. CI runs the suite on SQLite, PostgreSQL 16 (as a role without `BYPASSRLS`) and MySQL 8.4, with tests that race sends, reactions and creates from four servers at once.
+Every change to a thread locks its row, so its changes are numbered one at a time whichever server makes them, a retry that waited behind its first try finds the message there, and a member taken out can't slip a change in after. On PostgreSQL and MySQL that's `SELECT .. FOR UPDATE`; SQLite takes its write lock when the transaction begins. Deadlock victims are retried up to five times. On MySQL the tables compare text as it's written (`utf8mb4_0900_bin`), not as its default collation does, so the keys `Kim` and `kim` are two members. CI runs the suite on SQLite, PostgreSQL 16 (as a role without `BYPASSRLS`) and MySQL 8.4, with tests that race sends, reactions and creates from four servers at once.
 
 ## Testing
 
@@ -333,10 +355,11 @@ The package's own tests run with `cargo test --features laravel/database-sqlite`
 
 - **No routes, typing indicators or presence:** the application writes its routes, and typing can go over Reverb's client events.
 - **No edit history**, no threads within threads, no message search: with the `organization` feature bodies are sealed, so index them from `MessageSent` in a search engine of your own if you need one.
-- **A participant's threads come all at once**, and `unread_count` is a query per thread: fine for a family or a team, slow for an inbox of thousands.
+- **`unread_count` is a query per thread:** page an inbox with `user.threads().limit(..)` or `.paginate(..)`, and count a page at a time.
 - **Tombstones stay** for good, so a client that was away for a year still catches up.
-- **A server that stops** between writing a message's files and its row leaves the files unnamed on the disk.
-- Without the `organization` feature, bodies and files are stored as given.
+- **A server that stops** between writing a message's files and its row leaves the files unnamed on the disk, until a purge with the `organization` feature.
+- **Without the `organization` feature,** bodies and names are sealed with `APP_KEY`: rotate it with the old key in `APP_PREVIOUS_KEYS`, and keep it there. Files are stored as given, so use a disk that encrypts them, such as S3 with SSE-KMS.
+- **No limits but reactions:** a body, a file, the files of a message and the members of a thread are as big as your routes let them be.
 
 ## License
 

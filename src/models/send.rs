@@ -10,9 +10,7 @@ use crate::events::{Hint, MessageSent};
 use crate::integrations::organization::{self, Sealer};
 use crate::models::message::load;
 use crate::models::participant::Who;
-use crate::models::thread::{
-    ATTEMPTS, lock, member_of, member_query, members_of, next_seq, not_a_member,
-};
+use crate::models::thread::{ATTEMPTS, lock, member_query, members_of, membership, next_seq};
 use crate::{Attachment, Error, Message, MessageRow, Participant, PendingAttachment};
 
 /// A message on its way, which [`Thread::send`](crate::Thread::send) returns: await it to send
@@ -94,6 +92,8 @@ impl PendingMessage {
     }
 
     async fn send(self) -> laravel::Result<Message> {
+        // Members only, before a retry is read back or a file written: the lock checks again...
+        membership(self.thread, &self.by).await?;
         let id = self.id.unwrap_or_else(laravel::str::uuid7);
         if let Some(message) = self.sent_already(id).await? {
             return Ok(message);
@@ -101,7 +101,13 @@ impl PendingMessage {
         if self.body.is_empty() && self.attachments.is_empty() {
             return Err(Error::EmptyMessage.into());
         }
-        let body = Sealer::current().await?.seal(&self.body)?;
+        let sealer = Sealer::current().await?;
+        let body = sealer.seal(&self.body)?;
+        let names = self
+            .attachments
+            .iter()
+            .map(|attachment| sealer.seal(&attachment.name))
+            .collect::<laravel::Result<Vec<_>>>()?;
 
         // The files go first, outside the thread's lock, which they'd hold up...
         let disk = ChatConfig::current().disk;
@@ -120,9 +126,7 @@ impl PendingMessage {
 
         let sent = db::transaction_with_attempts(ATTEMPTS, async |_| {
             let thread = lock(self.thread).await?;
-            if member_of(self.thread, &self.by).await?.is_none() {
-                return Err(not_a_member(self.thread, &self.by));
-            }
+            membership(self.thread, &self.by).await?;
             // A retry that waited for the lock behind its first try...
             if MessageRow::in_organization()?
                 .filter(MessageRow::id.eq(id))
@@ -152,13 +156,13 @@ impl PendingMessage {
                 body: body.as_str(),
             })
             .await?;
-            for (position, (attachment, (file, path))) in
-                self.attachments.iter().zip(&files).enumerate()
+            for (position, ((attachment, name), (file, path))) in
+                self.attachments.iter().zip(&names).zip(&files).enumerate()
             {
                 create!(Attachment {
                     id: *file,
                     message_id: id,
-                    name: &attachment.name,
+                    name,
                     content_type: &attachment.content_type,
                     size: i64::try_from(attachment.contents.len()).unwrap_or(i64::MAX),
                     disk: disk.clone(),

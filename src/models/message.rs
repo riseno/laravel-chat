@@ -10,8 +10,11 @@ use serde::Serialize;
 use crate::events::{Hint, MessageDeleted, MessageEdited, ReactionAdded, ReactionRemoved};
 use crate::integrations::organization::{self, Sealer};
 use crate::models::participant::{self, Who};
-use crate::models::thread::{ATTEMPTS, lock, member_of, members_of, next_seq, not_a_member};
+use crate::models::thread::{ATTEMPTS, lock, members_of, membership, next_seq};
 use crate::{Attachment, Error, HasConversations, MessageRow, Participant, Reaction};
+
+/// How many different reactions one member may leave on one message.
+const REACTIONS: u64 = 20;
 
 /// A message in a thread, its body opened. A deleted one is a tombstone: no body, files or
 /// reactions, and `deleted_at` set, so replies to it and clients catching up still know it.
@@ -111,8 +114,9 @@ impl Message {
         participant::find(&self.author_type, &self.author_id).await
     }
 
-    /// Change its body, when [`HasConversations::can_edit_message`] lets `by`: by default, its
-    /// author. It keeps its place and files, and `edited_at` says when.
+    /// Change its body, when `by` is a member of its thread and
+    /// [`HasConversations::can_edit_message`] lets it: by default, its author. It keeps its place
+    /// and files, and `edited_at` says when.
     ///
     /// ```no_run
     /// # async fn example(mut message: laravel_chat::Message, sam: impl laravel_chat::HasConversations) -> laravel::Result<()> {
@@ -122,22 +126,23 @@ impl Message {
     ///
     /// # Errors
     ///
-    /// [`Error::NotAllowed`], [`Error::MessageDeleted`], [`Error::EmptyMessage`] for no body
-    /// and no files, and the database's.
+    /// [`Error::NotAMember`], [`Error::NotAllowed`], [`Error::MessageDeleted`],
+    /// [`Error::EmptyMessage`] for no body and no files, and the database's.
     pub async fn edit<M: HasConversations>(
         &mut self,
         by: &M,
         body: impl Into<String>,
     ) -> laravel::Result<()> {
         let body = body.into();
+        let who = Who::of(by);
+        membership(self.thread_id, &who).await?;
         self.allowed(by, "edit", by.can_edit_message(self).await?)?;
         if body.is_empty() && self.attachments.is_empty() {
             return Err(Error::EmptyMessage.into());
         }
         let sealed = Sealer::current().await?.seal(&body)?;
-        let who = Who::of(by);
         db::transaction_with_attempts(ATTEMPTS, async |_| {
-            let (thread, row) = self.locked().await?;
+            let (thread, row) = self.locked(&who).await?;
             if row.deleted_at.is_some() {
                 return Err(Error::MessageDeleted { message: self.id }.into());
             }
@@ -164,9 +169,9 @@ impl Message {
         self.reload().await
     }
 
-    /// Delete it for everyone, when [`HasConversations::can_delete_message`] lets `by`: by
-    /// default, its author. Its body, files and reactions go, and it stays as a tombstone.
-    /// Deleting a deleted message does nothing.
+    /// Delete it for everyone, when `by` is a member of its thread and
+    /// [`HasConversations::can_delete_message`] lets it: by default, its author. Its body, files
+    /// and reactions go, and it stays as a tombstone. Deleting a deleted message does nothing.
     ///
     /// ```no_run
     /// # async fn example(mut message: laravel_chat::Message, sam: impl laravel_chat::HasConversations) -> laravel::Result<()> {
@@ -177,11 +182,13 @@ impl Message {
     ///
     /// # Errors
     ///
-    /// [`Error::NotAllowed`], the disk's, and the database's.
+    /// [`Error::NotAMember`], [`Error::NotAllowed`], the disk's, and the database's.
     pub async fn delete<M: HasConversations>(&mut self, by: &M) -> laravel::Result<()> {
         if self.is_deleted() {
             return Ok(());
         }
+        let who = Who::of(by);
+        membership(self.thread_id, &who).await?;
         self.allowed(by, "delete", by.can_delete_message(self).await?)?;
         // The files go first: should what follows fail, deleting again finishes the job, where
         // the other way round could leave files no row names...
@@ -192,9 +199,8 @@ impl Message {
         for file in &files {
             organization::delete(file.disk.as_deref(), &file.path).await?;
         }
-        let who = Who::of(by);
         db::transaction_with_attempts(ATTEMPTS, async |_| {
-            let (thread, row) = self.locked().await?;
+            let (thread, row) = self.locked(&who).await?;
             if row.deleted_at.is_some() {
                 return Ok(());
             }
@@ -230,7 +236,7 @@ impl Message {
     }
 
     /// React with `emoji`, as `by`, a member. Reacting twice with the same emoji is one
-    /// reaction.
+    /// reaction, and a member leaves at most 20 different ones on a message.
     ///
     /// ```no_run
     /// # async fn example(mut message: laravel_chat::Message, alex: impl laravel_chat::HasConversations) -> laravel::Result<()> {
@@ -240,8 +246,8 @@ impl Message {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidReaction`], [`Error::NotAMember`], [`Error::MessageDeleted`], and the
-    /// database's.
+    /// [`Error::InvalidReaction`], [`Error::TooManyReactions`], [`Error::NotAMember`],
+    /// [`Error::MessageDeleted`], and the database's.
     pub async fn react<M: HasConversations>(&mut self, by: &M, emoji: &str) -> laravel::Result<()> {
         self.reaction(by, emoji, true).await
     }
@@ -280,21 +286,22 @@ impl Message {
         }
         let who = Who::of(by);
         db::transaction_with_attempts(ATTEMPTS, async |_| {
-            let (thread, row) = self.locked().await?;
-            if member_of(self.thread_id, &who).await?.is_none() {
-                return Err(not_a_member(self.thread_id, &who));
-            }
+            let (thread, row) = self.locked(&who).await?;
             if row.deleted_at.is_some() {
                 return Err(Error::MessageDeleted { message: self.id }.into());
             }
-            let mine = Reaction::in_organization()?.filter(
+            let all_mine = Reaction::in_organization()?.filter(
                 Reaction::message_id.eq(self.id)
                     & Reaction::participant_type.eq(who.kind.as_str())
-                    & Reaction::participant_id.eq(who.id.as_str())
-                    & Reaction::emoji.eq(emoji),
+                    & Reaction::participant_id.eq(who.id.as_str()),
             );
+            let mine = all_mine.clone().filter(Reaction::emoji.eq(emoji));
             if mine.clone().exists().await? == add {
                 return Ok(());
+            }
+            // Every read of the message loads its reactions, so a member can't pile them up...
+            if add && all_mine.count().await? >= REACTIONS {
+                return Err(Error::TooManyReactions.into());
             }
             let seq = next_seq(&thread, false).await?;
             if add {
@@ -425,9 +432,10 @@ impl Message {
         Ok(MessageRow::in_organization()?.filter(MessageRow::id.eq(self.id)))
     }
 
-    /// The thread, locked, and the message's row as it is under the lock.
-    async fn locked(&self) -> laravel::Result<(crate::ThreadRow, MessageRow)> {
+    /// The thread, locked, and the message's row as it is under the lock, for `who`, a member.
+    async fn locked(&self, who: &Who) -> laravel::Result<(crate::ThreadRow, MessageRow)> {
         let thread = lock(self.thread_id).await?;
+        membership(self.thread_id, who).await?;
         let row = self
             .row()?
             .first()
@@ -577,14 +585,16 @@ pub(crate) async fn load(rows: Vec<MessageRow>) -> laravel::Result<Vec<Message>>
     if rows.is_empty() {
         return Ok(Vec::new());
     }
+    let sealer = Sealer::current().await?;
     let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
     let mut attachments: HashMap<Uuid, Vec<Attachment>> = HashMap::new();
-    for attachment in Attachment::in_organization()?
+    for mut attachment in Attachment::in_organization()?
         .filter(Attachment::message_id.is_in(ids.clone()))
         .order_by(Attachment::position)
         .get()
         .await?
     {
+        attachment.name = sealer.open(&attachment.name)?;
         attachments
             .entry(attachment.message_id)
             .or_default()
@@ -602,7 +612,6 @@ pub(crate) async fn load(rows: Vec<MessageRow>) -> laravel::Result<Vec<Message>>
             .or_default()
             .push(reaction);
     }
-    let sealer = Sealer::current().await?;
     rows.into_iter()
         .map(|row| {
             Ok(Message {

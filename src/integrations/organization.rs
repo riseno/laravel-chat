@@ -1,9 +1,9 @@
 //! The `organization` feature: each laravel-organization `Organization` has threads of its own,
-//! and message bodies and files are sealed with its key. Without the feature, everything is
-//! organization `0`, and bodies and files are stored as given.
+//! and message bodies, names and files are sealed with its key. Without the feature, everything
+//! is organization `0`, bodies and names are sealed with `APP_KEY`, and files are stored as given.
 
-/// Seals and opens message bodies: with the current organization's key under the feature, as
-/// given without it.
+/// Seals and opens message bodies and names: with the current organization's key under the
+/// feature, with `APP_KEY` without it.
 pub(crate) struct Sealer {
     #[cfg(feature = "organization")]
     encrypter: laravel::crypt::Encrypter,
@@ -87,11 +87,11 @@ mod sealed {
         }
 
         pub(crate) fn seal(&self, body: &str) -> laravel::Result<String> {
-            Ok(body.to_owned())
+            laravel::crypt::encrypt_string(body)
         }
 
         pub(crate) fn open(&self, sealed: &str) -> laravel::Result<String> {
-            Ok(sealed.to_owned())
+            laravel::crypt::decrypt_string(sealed)
         }
     }
 

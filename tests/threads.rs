@@ -147,6 +147,37 @@ async fn a_participants_threads_come_latest_active_first() {
         .unwrap();
 }
 
+#[tokio::test]
+async fn a_big_inbox_comes_a_page_at_a_time() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let sam = user("Sam").await;
+            for n in 1..=5 {
+                Thread::create()
+                    .name(format!("Thread {n}"))
+                    .by(&sam)
+                    .await?;
+                cluster.app().travel(1.minutes());
+            }
+
+            let latest: Vec<_> = sam
+                .threads()
+                .limit(2)
+                .await?
+                .into_iter()
+                .filter_map(|thread| thread.name)
+                .collect();
+            assert_eq!(latest, ["Thread 5", "Thread 4"]);
+            let page = sam.threads().paginate(2).await?;
+            assert_eq!((page.total(), page.last_page()), (5, 3));
+            assert_eq!(page.items()[1].name.as_deref(), Some("Thread 4"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
 async fn names(user: &User) -> laravel::Result<Vec<String>> {
     Ok(user
         .threads()

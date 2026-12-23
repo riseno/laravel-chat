@@ -13,25 +13,37 @@ Every public item, by type. `P` is any model that implements `HasConversations`;
 | `TABLES` | `["chat_threads", "chat_participants", "chat_messages", "chat_reactions", "chat_attachments"]`, for a migration of yours |
 | `prelude::*` | `Attachment`, `ChatServiceProvider`, `Error`, `HasConversations`, `Message`, `Participant`, `Thread` |
 
+Bodies and the names of threads and files are sealed: with the current organization's key under the `organization` feature, with `APP_KEY` without it.
+
 ## `HasConversations`
 
 A model that takes part, with an empty `impl`. Its key may be `i64`, `u64`, `Uuid` or `String`: rows keep the model's morph name (`user`, or `#[model(morph = "..")]`) and its key as text.
 
 | Method | Returns |
 | --- | --- |
-| `threads()` | `Vec<Thread>` it's a member of, the latest active first |
-| `can_edit_message(&Message)` | `bool`, by default whether it wrote the message. Override it for moderators |
+| `threads()` | [`Threads`](#threads): those it's a member of now, the latest active first; await it for `Vec<Thread>` |
+| `can_edit_message(&Message)` | `bool`, by default whether it wrote the message. Override it for moderators. Asked of members only |
 | `can_delete_message(&Message)` | The same, for deleting |
+
+### `Threads`
+
+| Method | Returns |
+| --- | --- |
+| `.limit(n)` | At most `n`; await it |
+| `.find(id)` | `Option<Thread>`, while it's a member of the thread |
+| `.find_or_fail(id)` | `Thread`, or `Error::ThreadNotFound` (`404`) for anyone not a member now: where a route starts |
+| `.paginate(per_page)` | `laravel::pagination::Paginator<Thread>`, from the request's `page` |
+| `.get()` | `Vec<Thread>`, as awaiting it does |
 
 ## `Thread`
 
-Fields: `id: Uuid`, `name: Option<String>`, `meta: Value`, `seq: i64` (its latest change when read), `created_by_type` and `created_by_id: Option<String>`, `active_at` (its last message, or when it was made), `created_at`, `updated_at`; `organization_id` isn't serialized.
+Fields: `id: Uuid`, `name: Option<String>` (opened), `meta: Value`, `seq: i64` (its latest change when read), `created_by_type` and `created_by_id: Option<String>`, `active_at` (its last message, or when it was made), `created_at`, `updated_at`; `organization_id` isn't serialized.
 
 | Method | Returns |
 | --- | --- |
 | `Thread::create()` | `PendingThread`; await it for the `Thread` |
-| `Thread::find(id)` | `Option<Thread>` in the current organization |
-| `Thread::find_or_fail(id)` | `Thread`, or `Error::ThreadNotFound` |
+| `Thread::find(id)` | `Option<Thread>` in the current organization, whoever asks: for jobs and admin screens; a route uses `user.threads().find_or_fail(id)` |
+| `Thread::find_or_fail(id)` | `Thread`, or `Error::ThreadNotFound`, whoever asks |
 | `send(&P, body)` | `PendingMessage`; await it for the `Message` |
 | `messages()` | [`Messages`](#messages), oldest first |
 | `message(id)` | `Option<Message>` of this thread |
@@ -48,8 +60,8 @@ Fields: `id: Uuid`, `name: Option<String>`, `meta: Value`, `seq: i64` (its lates
 
 | Method | Sets |
 | --- | --- |
-| `.id(uuid)` | The client's ID: the same one from the same creator returns the thread made first; from anyone else, `Error::IdTaken` |
-| `.name(name)` | Its name |
+| `.id(uuid)` | The client's ID: the same one from the same creator returns the thread made first; from anyone else, `Error::IdTaken`. Without `.by(..)`, it returns the thread made with it and no creator |
+| `.name(name)` | Its name, sealed |
 | `.meta(json)` | The application's own details, not sealed |
 | `.by(&P)` | Its creator, also a member |
 | `.members([&a, &b])`, `.member(&P)` | Members, of one type per call |
@@ -60,13 +72,13 @@ Fields: `id: Uuid`, `thread_id`, `author_type`, `author_id`, `seq` (its place), 
 
 | Method | Returns |
 | --- | --- |
-| `Message::find(id)` | `Option<Message>` in the current organization |
+| `Message::find(id)` | `Option<Message>` in the current organization, whoever asks |
 | `is_by(&M)` | `bool`: whether it wrote it |
 | `is_deleted()` | `bool` |
 | `author::<M>()` | `Option<M>` when its author is an `M` |
-| `edit(&P, body)` | Changes the body when `can_edit_message` allows; reloads `self` |
-| `delete(&P)` | Deletes it for everyone when `can_delete_message` allows: body, files and reactions go, the row stays. A second delete does nothing |
-| `react(&P, emoji)`, `unreact(&P, emoji)` | One reaction per member, message and emoji, 1 to 64 bytes |
+| `edit(&P, body)` | Changes the body, for a member when `can_edit_message` allows; reloads `self` |
+| `delete(&P)` | Deletes it for everyone, for a member when `can_delete_message` allows: body, files and reactions go, the row stays. A second delete does nothing |
+| `react(&P, emoji)`, `unreact(&P, emoji)` | One reaction per member, message and emoji, 1 to 64 bytes; at most 20 per member and message |
 | `seen_by()` | `Vec<Participant>`: members but the author who have read it |
 | `seen()` | `bool`: every member but the author has read it; `false` while it's alone |
 
@@ -74,7 +86,7 @@ Fields: `id: Uuid`, `thread_id`, `author_type`, `author_id`, `seq` (its place), 
 
 | Method | Sets |
 | --- | --- |
-| `.id(uuid)` | The client's ID: the same one from the same author in the same thread returns the message sent first, on any server; otherwise `Error::IdTaken` |
+| `.id(uuid)` | The client's ID: the same one from the same author in the same thread returns the message sent first, on any server, while the author is a member; otherwise `Error::IdTaken` |
 | `.reply_to(&message or uuid)` | A message of the same thread, else `Error::ReplyElsewhere` |
 | `.attach(PendingAttachment)` | A file; call it again for more |
 
@@ -91,13 +103,14 @@ Fields: `id: Uuid`, `thread_id`, `author_type`, `author_id`, `seq` (its place), 
 
 ## `Attachment`
 
-A model of `chat_attachments`. Fields: `id`, `message_id`, `name` (as sent, never a path), `content_type`, `size`, `meta: Value`, `created_at`; `disk`, `path` and `position` aren't serialized.
+A model of `chat_attachments`. Fields: `id`, `message_id`, `name` (as sent, never a path; sealed in its row, opened in a `Message`), `content_type`, `size`, `meta: Value`, `created_at`; `disk`, `path` and `position` aren't serialized.
 
 | Method | Returns |
 | --- | --- |
 | `Attachment::make(name, content_type, bytes)` | `PendingAttachment` |
 | `Attachment::upload(&UploadedFile)` | `PendingAttachment` with the device's name and the type the bytes show, `application/octet-stream` when they show none |
 | `PendingAttachment::meta(json)` | The application's own details, such as a voice note's length, not sealed |
+| `download()` | `laravel::http::Download` of the bytes, opened, for a route to return: the sent name, `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and its type only for an image, audio or a video, else `application/octet-stream` |
 | `contents()` | `Bytes`, opened |
 
 ## `Participant` and `Reaction`
@@ -130,12 +143,13 @@ In `laravel_chat::events`; each derives `Event` and `Queueable` and carries `org
 | --- | --- | --- |
 | `ThreadNotFound { thread }` | 404 | No such thread in the current organization |
 | `MessageNotFound { message }` | 404 | No such message in the current organization |
-| `NotAMember { thread, participant }` | 403 | Sending, reacting or reading by someone who isn't a member |
+| `NotAMember { thread, participant }` | 403 | Sending, editing, deleting, reacting or marking read by someone who isn't a member now |
 | `NotAllowed { action, message, participant }` | 403 | Editing or deleting another's message, by default |
 | `IdTaken { id }` | 409 | A client's ID that's another creator's, author's, thread's or organization's |
 | `MessageDeleted { message }` | 409 | Editing or reacting to a deleted message |
 | `EmptyMessage` | 422 | No body and no files |
 | `InvalidReaction { length }` | 422 | A reaction that isn't 1 to 64 bytes |
+| `TooManyReactions` | 422 | A member's 21st different reaction to a message |
 | `ReplyElsewhere { message }` | 422 | A reply to another thread's message |
 
 With the `organization` feature, every call outside an organization fails with laravel-organization's `NoCurrentOrganization`.
@@ -144,16 +158,16 @@ With the `organization` feature, every call outside an organization fails with l
 
 | Table | Rows |
 | --- | --- |
-| `chat_threads` | `ThreadRow`: a thread, its `seq` and `active_at` |
+| `chat_threads` | `ThreadRow`: a thread, its `seq` and `active_at`; `name` sealed |
 | `chat_participants` | `Participant`: a member, past or present, and its `read_seq` |
-| `chat_messages` | `MessageRow`: a message; `body` sealed with the `organization` feature, `NULL` once deleted |
+| `chat_messages` | `MessageRow`: a message; `body` sealed, `NULL` once deleted |
 | `chat_reactions` | `Reaction` |
-| `chat_attachments` | `Attachment`: a file's name, type, size, disk and path |
+| `chat_attachments` | `Attachment`: a file's name (sealed), type, size, disk and path |
 
-`ThreadRow` and `MessageRow` are public for exports (`.decrypting(MessageRow::body)`) and reports of your own; write through `Thread` and `Message`, which lock the thread and number each change. Every table has `organization_id`, `0` without the feature.
+`ThreadRow` and `MessageRow` are public for exports (`.decrypting(MessageRow::body)`, `.decrypting(ThreadRow::name)`, `.decrypting(Attachment::name)`) and reports of your own; write through `Thread` and `Message`, which lock the thread and number each change. Every table has `organization_id`, `0` without the feature. On MySQL the tables' text is `utf8mb4_0900_bin`, so keys and reactions compare as written.
 
 ## Features
 
 | Feature | Adds |
 | --- | --- |
-| `organization` | laravel-organization 0.4: threads per organization, behind its guard and, with `rls::enable` on `TABLES`, its row-level security; bodies sealed with `encrypter()`, files with `storage().encrypted()` |
+| `organization` | laravel-organization 0.4: threads per organization, behind its guard and, with `rls::enable` on `TABLES`, its row-level security; bodies and names sealed with `encrypter()`, files with `storage().encrypted()`. Without it, bodies and names are sealed with `APP_KEY`, and files are stored as given |
