@@ -8,12 +8,12 @@ Support desks, team chat, marketplaces and family apps all need the same convers
 
 ## Installation
 
-Requires Rust 1.99 or newer and `laravel-rust` 0.5.0, on SQLite, PostgreSQL or MySQL. For `laravel-rust` 0.4, use laravel-chat 0.1.x.
+Requires Rust 1.99 or newer and `laravel-rust` 0.7.0, on SQLite, PostgreSQL or MySQL. For `laravel-rust` 0.5, use laravel-chat 0.2.x, and for 0.4, 0.1.x.
 
 ```toml
 [dependencies]
-laravel-chat = "0.2"
-# laravel-chat = { version = "0.2", features = ["organization"] }   # laravel-organization 0.5
+laravel-chat = "0.3"
+# laravel-chat = { version = "0.3", features = ["organization"] }   # laravel-organization 0.6
 ```
 
 Then register the provider and run `migrate`: see [Setup](#setup).
@@ -374,7 +374,7 @@ They're in `laravel_chat::events`, and each runs its listeners as it's dispatche
 With the `organization` feature, each laravel-organization `Organization` has threads of its own, and bodies and files are sealed with its key.
 
 ```toml
-laravel-chat = { version = "0.2", features = ["organization"] }
+laravel-chat = { version = "0.3", features = ["organization"] }
 ```
 
 - **Chat runs in an organization:** a request behind `IdentifyOrganization`, a job with `InOrganization` (a chat event's queued listener too, as [Events](#events) shows), or `organization.execute(..)`. Outside one, every call fails with `NoCurrentOrganization`, so nothing is written without one. Another organization's thread is `Error::ThreadNotFound`, and its IDs are `Error::IdTaken`, without saying whose.
